@@ -405,6 +405,10 @@ static void htfg_op_find_pid(struct htfg_op *kop)
 		if (!p->mm)
 			continue;
 		clen = strnlen(p->comm, TASK_COMM_LEN - 1);
+		/* 空 comm（PR_SET_NAME("")）会让 strncmp(..., 0)==0 恒真，
+		 * 64 个候选槽可被诱饵进程占满 → 跳过（2026-11-10 修复） */
+		if (clen == 0)
+			continue;
 		if (clen > namelen)
 			continue;
 		if (strncmp(p->comm, name, clen) != 0)
@@ -1041,17 +1045,23 @@ out_put:
  */
 
 /* 以内核特权方式打开只读文件；flags 额外叠加 __FMODE_NONOTIFY（不产生
- * fsnotify 事件）。调用者对返回的 file 自行 filp_close。 */
+ * fsnotify 事件）。调用者对返回的 file 自行 filp_close。
+ * 注意：dentry_open 在 do_dentry_open 内会对路径 path_get 自持一份引用，
+ * kern_path 得到的这份必须在调用后 path_put（成功/失败都释放），否则每次
+ * 冷验签（约 43 次打开）都会泄漏一份 dentry/mount 引用（2026-11-10 修复）。 */
 static struct file *htfg_kopen(const char *path, int flags,
 			       const struct cred *cred)
 {
 	struct path p;
+	struct file *f;
 	int ret;
 
 	ret = kern_path(path, LOOKUP_FOLLOW, &p);
 	if (ret)
 		return ERR_PTR(ret);
-	return dentry_open(&p, flags | __FMODE_NONOTIFY, cred);
+	f = dentry_open(&p, flags | __FMODE_NONOTIFY, cred);
+	path_put(&p);
+	return f;
 }
 
 /* 同 htfg_kopen，但尽量带 O_NOATIME；个别凭据没有 CAP_FOWNER 时退回无
