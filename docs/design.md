@@ -78,7 +78,7 @@ if (!htfg_identity_allowed()) return -EINVAL;
 
 - **校验**：`x<W, y<H, x+w≤W, y+h≤H`（W/H = 当前 CRTC `adjusted_mode`），越界 `-EINVAL`，不静默裁剪。
 - **内存（固定上限）**：首次抓帧按屏幕模式一次性分配 2 × 全屏 GEM（vendor 双缓冲乒乓）+ 1 × 全屏 PPM（vmalloc），驱动生命周期内不释放、不随区域变化重分配；首次 enable 时 vendor 自己分配的 128 宽 stock 缓冲保留不释放（防在途 WDMA UAF）。
-- **机制**：`cwb_info = *(void **)((char *)crtc + 0x1388)`（vendor mediatek-drm.ko 反汇编核对，`sizeof(mtk_cwb_info)=0xB0`）。每次抓帧把 `buffer[0/1].dst_roi` 设为请求矩形；vendor 的 `_mtk_crtc_cwb_addon_module_connect()` 用它编程 WDMA `CLIP_COORD/CLIP_SIZE`（源画面裁剪窗口），`pitch=dst_roi.width*3`，`copy_buf()` 只把 `copy_w*copy_h*3` 字节拷到 user_buffer。抓帧序列：首次 enable 建 stock 缓冲 → 替换为全屏 GEM → enable + 200ms 预热 → `user_buffer=PPM` 武装一帧 → 最多 1200ms 等 `copy_done` → 始终 `enable(0)`。
+- **机制**：`cwb_info = *(void **)((char *)crtc + 0x1388)`（vendor mediatek-drm.ko 反汇编核对，`sizeof(mtk_cwb_info)=0xB0`）。每次抓帧把 `buffer[0/1].dst_roi` 设为请求矩形；vendor 的 `_mtk_crtc_cwb_addon_module_connect()` 用它编程 WDMA `CLIP_COORD/CLIP_SIZE`（源画面裁剪窗口），`pitch=dst_roi.width*3`，`copy_buf()` 只把 `copy_w*copy_h*3` 字节拷到 user_buffer。抓帧序列：首次 enable 建 stock 缓冲 → 替换为全屏 GEM → enable + 预热（每 5ms 轮询 `copy_w/copy_h` 就绪即提前继续；200ms 上限回退，最坏等于旧的固定 200ms 死等）→ `user_buffer=PPM` 武装一帧 → 最多 1200ms 等 `copy_done` → 始终 `enable(0)`。
 - **CFI**：vendor `copy_done` 规范类型 `void (void *, enum CWB_BUFFER_TYPE)`；回调同名枚举/签名，不得 `__nocfi`；反向调 vendor 函数指针的三个包装用 `__nocfi`。
 - **像素**：RGB888，vendor 内存序 B,G,R，`copy_done` 内按本帧 `w*h*3` 原地交换为 R,G,B；`SCREEN_READ` 限长本帧大小。
 - **身份门**：与其余 op 完全相同（生产仅 htai 证书）。

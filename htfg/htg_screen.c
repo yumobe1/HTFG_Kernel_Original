@@ -66,7 +66,8 @@ static_assert(offsetof(struct mtk_cwb_info, funcs) == 0xA8,
 
 #define HTG_SCREEN_WAIT_MS	1200	/* SCREEN_CAPTURE 等待 copy_done 上限 */
 #define HTG_DISABLE_GRACE_MS	100
-#define HTG_WARMUP_MS		200
+#define HTG_WARMUP_MS		200	/* 预热等待上限（轮询不到就绪时按老逻辑继续） */
+#define HTG_WARMUP_POLL_MS	5	/* 预热轮询间隔：copy_w/copy_h 就绪即提前继续 */
 
 typedef bool (*htg_cwb_enable_fn)(int en,
 				  const struct mtk_cwb_funcs *funcs,
@@ -482,6 +483,7 @@ static int htg_capture(struct htg_screen *s)
 {
 	struct mtk_cwb_info *info = s->cwb_info;
 	unsigned long waited;
+	unsigned int poll_ms;
 
 	if (!info)
 		return -ENODEV;
@@ -514,10 +516,23 @@ static int htg_capture(struct htg_screen *s)
 	 * (give_buf() uses the same base address for both pipes instead of
 	 * adding the right-half offset); we only need the frame that the path
 	 * connect configured, not the alternated next buffer.
+	 *
+	 * The wait is a bounded poll instead of a fixed sleep: copy_w/copy_h
+	 * were zeroed above, so them reaching the requested rect proves the
+	 * path connected and the WDMA has processed a frame after enable(1).
+	 * Proceed as soon as that happens; if it never settles, wait the full
+	 * HTG_WARMUP_MS and continue exactly like the old fixed sleep.
+	 * READ_ONCE: the vendor updates these fields from its monitor context.
 	 */
 	if (!htg_cwb_enable_call(s->cwb_enable, 1, &htg_cwb_funcs))
 		return -ENODEV;
-	msleep(HTG_WARMUP_MS);
+	for (poll_ms = 0; poll_ms < HTG_WARMUP_MS;
+	     poll_ms += HTG_WARMUP_POLL_MS) {
+		if (READ_ONCE(info->copy_w) == s->rect_w &&
+		    READ_ONCE(info->copy_h) == s->rect_h)
+			break;
+		msleep(HTG_WARMUP_POLL_MS);
+	}
 
 	reinit_completion(&htg_copy_done);
 	WRITE_ONCE(s->waiting, true);
