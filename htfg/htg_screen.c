@@ -483,7 +483,7 @@ static int htg_capture(struct htg_screen *s)
 {
 	struct mtk_cwb_info *info = s->cwb_info;
 	unsigned long waited;
-	unsigned int poll_ms;
+	unsigned long warmup_end;
 
 	if (!info)
 		return -ENODEV;
@@ -518,16 +518,23 @@ static int htg_capture(struct htg_screen *s)
 	 * connect configured, not the alternated next buffer.
 	 *
 	 * The wait is a bounded poll instead of a fixed sleep: copy_w/copy_h
-	 * were zeroed above, so them reaching the requested rect proves the
-	 * path connected and the WDMA has processed a frame after enable(1).
-	 * Proceed as soon as that happens; if it never settles, wait the full
-	 * HTG_WARMUP_MS and continue exactly like the old fixed sleep.
-	 * READ_ONCE: the vendor updates these fields from its monitor context.
+	 * are refreshed on every SOF from the WDMA CLIP_SIZE register (vendor
+	 * MUTEX IRQ -> mtk_drm_cwb_backup_copy_size), independent of
+	 * user_buffer, so them reaching the requested rect proves the CWB
+	 * path has been programmed for this rect.  Proceed as soon as that
+	 * happens; if it never settles, continue after HTG_WARMUP_MS exactly
+	 * like the old fixed sleep.
+	 *
+	 * Bound the loop by wall clock, not by iteration count: at HZ=250
+	 * msleep(5) actually sleeps ~3 jiffies (~12 ms), so counting
+	 * iterations would overshoot HTG_WARMUP_MS badly on the no-commit
+	 * (timeout) path.
+	 * READ_ONCE: the vendor updates these fields from IRQ context.
 	 */
 	if (!htg_cwb_enable_call(s->cwb_enable, 1, &htg_cwb_funcs))
 		return -ENODEV;
-	for (poll_ms = 0; poll_ms < HTG_WARMUP_MS;
-	     poll_ms += HTG_WARMUP_POLL_MS) {
+	warmup_end = jiffies + msecs_to_jiffies(HTG_WARMUP_MS);
+	while (time_before(jiffies, warmup_end)) {
 		if (READ_ONCE(info->copy_w) == s->rect_w &&
 		    READ_ONCE(info->copy_h) == s->rect_h)
 			break;
