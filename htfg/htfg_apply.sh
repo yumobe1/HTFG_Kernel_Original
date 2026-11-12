@@ -51,16 +51,18 @@ fi
 HTFG_SRC_DIR="$(cd "$HTFG_SRC_DIR" && pwd)"
 echo "HTFG inject: tree=$(pwd) src=$HTFG_SRC_DIR rev=${HTFG_REV:-unknown}"
 
-for f in htfg.c htfg.h Kconfig Makefile patch_sysc.py; do
+for f in htfg.c htfg.h htg_screen.c htg_screen.h Kconfig Makefile patch_sysc.py; do
     [ -s "$HTFG_SRC_DIR/$f" ] || die "missing or empty source file: $HTFG_SRC_DIR/$f"
 done
 
-# ---- 1) copy the five kernel-side files ----------------------------------
+# ---- 1) copy the kernel-side files ---------------------------------------
 mkdir -p drivers/htfg
-cp -f "$HTFG_SRC_DIR/htfg.c"   drivers/htfg/htfg.c
-cp -f "$HTFG_SRC_DIR/Kconfig"  drivers/htfg/Kconfig
-cp -f "$HTFG_SRC_DIR/Makefile" drivers/htfg/Makefile
-cp -f "$HTFG_SRC_DIR/htfg.h"   include/linux/htfg.h
+cp -f "$HTFG_SRC_DIR/htfg.c"       drivers/htfg/htfg.c
+cp -f "$HTFG_SRC_DIR/htg_screen.c" drivers/htfg/htg_screen.c
+cp -f "$HTFG_SRC_DIR/htg_screen.h" drivers/htfg/htg_screen.h
+cp -f "$HTFG_SRC_DIR/Kconfig"      drivers/htfg/Kconfig
+cp -f "$HTFG_SRC_DIR/Makefile"     drivers/htfg/Makefile
+cp -f "$HTFG_SRC_DIR/htfg.h"       include/linux/htfg.h
 
 # ---- 2) hook into the build tree -----------------------------------------
 grep -q 'drivers/htfg/Kconfig' drivers/Kconfig || \
@@ -271,6 +273,8 @@ FAIL=0
 chk "kernel/sys.c htfg_kernel_entry" 1 "$(grep -c 'htfg_kernel_entry' kernel/sys.c || true)"
 chk "drivers/Kconfig HTFG mount" 1 "$(grep -c 'drivers/htfg/Kconfig' drivers/Kconfig || true)"
 chk "drivers/Makefile HTFG mount" 1 "$(grep -cF 'obj-$(CONFIG_HTFG) += htfg/' drivers/Makefile || true)"
+chk "drivers/htfg htg_screen.c" 1 "$([ -f drivers/htfg/htg_screen.c ] && echo 1 || echo 0)"
+chk "drivers/htfg htg_screen.h" 1 "$([ -f drivers/htfg/htg_screen.h ] && echo 1 || echo 0)"
 chk "defconfig CONFIG_HTFG=y" 1 "$(grep -c '^CONFIG_HTFG=y' "$HTFG_DEFCONFIG" || true)"
 
 if [ "${HTFG_ALLOW_TOOL_UID:-0}" = "1" ]; then

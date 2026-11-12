@@ -49,6 +49,9 @@
 #define HTFG_OP_GET_VMAS	4	/* 枚举目标进程的内存映射 */
 #define HTFG_OP_TOUCH_DEV	5	/* 查询触摸屏 input 设备信息（只读） */
 #define HTFG_OP_TOUCH_SEND	6	/* 注入触摸事件帧（本通道首个带副作用的原语） */
+#define HTFG_OP_SCREEN_CAPTURE	7	/* 按区域抓取一帧（CWB/WDMA，RGB888） */
+#define HTFG_OP_SCREEN_READ	8	/* 按偏移分块读回最近一帧 */
+#define HTFG_OP_SCREEN_FREE	9	/* 使当前帧失效（不释放缓冲） */
 
 /* ------------------------------------------------------------------ 上限 */
 #define HTFG_READ_MAX_LEN	(1024 * 1024)	/* READ_MEM 单次上限 1 MiB */
@@ -205,6 +208,49 @@ struct htfg_touch_info {	/* 144 字节 */
 	uint32_t dev_matches;		/* 出：命中总数（>1 时需按序号选取） */
 	char     sysfs_name[HTFG_TOUCH_SYSFS_LEN];	/* 形如 "input5"，NUL 结尾 */
 	uint32_t reserved[4];		/* 预留（当前填 0） */
+};
+
+/*
+ * ------------------------------------------------------------------ SCREEN
+ * 区域截屏（op 7/8/9）：vendor CWB/WDMA 只回写指定矩形，不抓全屏再裁。
+ *
+ * 内存：首次抓帧按 CRTC 当前模式（本机 1080×2412）一次性分配 2 × 全屏 GEM
+ *       + 1 × PPM，常驻不释放；之后区域位置/大小变化不触发任何分配（固定上限）。
+ *
+ * SCREEN_CAPTURE（op 7）：
+ *   入：buf = struct htfg_screen_info 指针、len ≥ sizeof(*info)；
+ *       x/y = 区域左上角（像素）；width/height = 区域宽高（像素），
+ *       传 0 表示"到屏幕右/下边缘"——x=y=width=height=0 即全屏。
+ *   出：count = 帧字节数；width/height/stride/format/size 按实际矩形填写，
+ *       status 预留为 0。
+ *   校验：x < W、y < H、x+w ≤ W、y+h ≤ H（W/H = 当前 CRTC 显示模式），
+ *       越界直接 -EINVAL，不静默裁剪。
+ *   错误：-ENODEV（符号/CRTC/屏幕不可用）、-EINVAL（区域越界或 vendor 布局
+ *       校验失败）、-ENOMEM（GEM/PPM 分配失败）、-ETIMEDOUT（等待 copy_done
+ *       超时）、-EIO（实际拷贝尺寸与矩形不符）、-EFAULT。
+ *
+ * SCREEN_READ（op 8）：按偏移读回最近一帧。
+ *   入：addr = 帧内偏移、buf = 用户缓冲、len = 本次长度（≤ HTFG_SCREEN_CHUNK_MAX）；
+ *   出：count = 实际拷贝字节数；帧内偏移越界 -EINVAL；无有效帧 -EAGAIN。
+ *
+ * SCREEN_FREE（op 9）：使当前帧失效（内核缓冲不释放，防在途 WDMA/memcpy UAF）。
+ *
+ * 像素格式：RGB888，每像素 3 字节，内存序 R,G,B（驱动在 copy_done 内把
+ * vendor 的 B,G,R 交换成 R,G,B）；行字节数 = width * 3，帧大小 = width*height*3。
+ */
+#define HTFG_SCREEN_INFO_SIZE	32	/* sizeof(struct htfg_screen_info) */
+#define HTFG_SCREEN_CHUNK_MAX	(1024 * 1024)	/* SCREEN_READ 单次上限 1 MiB */
+#define HTFG_SCREEN_FORMAT_RGB888	1
+
+struct htfg_screen_info {
+	uint32_t x;		/* 入：区域左上角 x（像素） */
+	uint32_t y;		/* 入：区域左上角 y（像素） */
+	uint32_t width;		/* 入：区域宽；0 = 到屏幕右边缘。出：实际宽 */
+	uint32_t height;	/* 入：区域高；0 = 到屏幕下边缘。出：实际高 */
+	uint32_t stride;	/* 出：行字节数 = width * 3 */
+	uint32_t format;	/* 出：HTFG_SCREEN_FORMAT_RGB888 */
+	uint32_t size;		/* 出：帧总字节数 = width * height * 3 */
+	uint32_t status;	/* 出：预留，当前 0 */
 };
 
 #ifdef __KERNEL__

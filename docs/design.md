@@ -2,7 +2,9 @@
 
 ## 1. 范围
 
-本仓库只负责**内核侧**：HTFG 驱动、`prctl` 入口、注入/校验脚本、独立构建 workflow 和原厂基线。App/reader/JNI 不在本仓库；它们继续使用旧项目 `UI_Fetch_KM` / `NEW_AI_JiaoBen`，协议 ABI 不变。
+本仓库只负责**内核侧**：HTFG 驱动、`prctl` 入口、注入/校验脚本、独立构建 workflow 和原厂基线。App/reader/JNI 不在本仓库；它们继续使用旧项目 `UI_Fetch_KM` / `NEW_AI_JiaoBen`。
+
+2026-11-12 起新增 `SCREEN`（op 7/8/9，区域截屏）：复用 vendor mediatek-drm 的 CWB/WDMA 通路，按 (x,y,w,h) 只回写屏幕上的指定矩形；固定上限分配（首次按屏幕模式分配全屏缓冲，之后恒定），细节见 §4.1。
 
 与旧 root 方案的区别：
 
@@ -13,7 +15,7 @@
 ## 2. 运行时链路
 
 1. App（htai 签名）经 `prctl(HTFG_PRCTL_MAGIC, op, ...)` 进 `htfg_kernel_entry`；
-2. op 1 = ping；op 2/3/4 = `READ_MEM`/`FIND_PID`/`GET_VMAS`；op 5/6 = `TOUCH_DEV`/`TOUCH_SEND`；
+2. op 1 = ping；op 2/3/4 = `READ_MEM`/`FIND_PID`/`GET_VMAS`；op 5/6 = `TOUCH_DEV`/`TOUCH_SEND`；op 7/8/9 = `SCREEN_CAPTURE`/`SCREEN_READ`/`SCREEN_FREE`（区域截屏）；
 3. 读内存走 present-only：`find_get_task_by_vpid` → `get_task_mm` → `mmap_read_lock` → `find_vma`/`follow_page(FOLL_GET|FOLL_FORCE)` → `kmap`/`memcpy` 到内核缓冲 → unlock → `copy_to_user` → `mmput`/`put_task_struct`；
 4. 触摸注入：`class_for_each_device` 定位真实触摸屏 `input_dev`（持引用、用完 `put_device`），`input_event()` 注入其管线；不注册 handler、不新建设备、不建 proc/sysfs；
 5. 失败统一 fail-closed：身份门未授权返回 `-EINVAL`（与 stock 未知 prctl option 不可区分）；冷验签投 `system_wq`，客户端短重试。
@@ -43,18 +45,19 @@ if (!htfg_identity_allowed()) return -EINVAL;
 
 ## 4. 内核源码改动
 
-`htfg/` 五个内核文件：
+`htfg/` 七个内核文件：
 
-- `htfg.c`：驱动主体；`htfg_kernel_entry` noinline；present-only；触摸；身份门；零 printk；
+- `htfg.c`：驱动主体；`htfg_kernel_entry` noinline；present-only；触摸；SCREEN 分发；身份门；零 printk；
 - `htfg.h`：ABI 头（内核/用户态共用）；
+- `htg_screen.c` / `htg_screen.h`：区域抓帧核心（vendor CWB/WDMA；结构体副本与 CFI 约定）；新增；
 - `Kconfig`：`CONFIG_HTFG`（bool，depends `INPUT`，select `CRYPTO_SHA256`，default n）+ `CONFIG_HTFG_ALLOW_TOOL_UID`（debug，default n）；
-- `Makefile`：`obj-$(CONFIG_HTFG) += htfg.o`；
+- `Makefile`：`obj-$(CONFIG_HTFG) += htfg.o htg_screen.o`；
 - `patch_sysc.py`：在 `kernel/sys.c` 的 `prctl()` 里、LSM 钩子之前插入 `htfg_kernel_entry` 调用；锚点失配即失败。
 
 `htfg_apply.sh`：
 
 1. 定位内核树（`HTFG_KERNEL_TREE` 或 `kernel_workspace/kernel_platform/common`）；
-2. 复制 5 文件；挂 `drivers/Kconfig`/`drivers/Makefile`；
+2. 复制 7 文件（含 `htg_screen.c/.h`）；挂 `drivers/Kconfig`/`drivers/Makefile`；
 3. 向 `HTFG_DEFCONFIG` 追加 `CONFIG_HTFG=y`（stock=`mgk_64_k510_defconfig`，fast=`gki_defconfig`）；
 4. `patch_sysc.py`；
 5. fake `config_data`：只过滤 `^CONFIG_HTFG`/`^# CONFIG_HTFG`（覆盖 `HTFG_ALLOW_TOOL_UID`），不改真实 `.config`；
@@ -62,6 +65,26 @@ if (!htfg_identity_allowed()) return -EINVAL;
 7. 计数自检（hook/mount/defconfig/fake marker/kheaders 各恰好一次），失败即红。
 
 `htfg_verify.sh`：见 `docs/verify.md`；stock 模式对 `baseline/stock.config.gz` 做全量 diff，只允许 `CONFIG_HTFG*`。
+
+### 4.1 SCREEN（区域截屏，op 7/8/9）
+
+协议（`htfg.h` 的 SCREEN 段，`struct htfg_screen_info` 32 字节）：
+
+| 字段 | 方向 | 语义 |
+|---|---|---|
+| `x`, `y` | 入 | 区域左上角（像素） |
+| `width`, `height` | 入/出 | 入：区域宽高；0 = 到屏幕右/下边缘（全 0 = 全屏）。出：实际宽高 |
+| `stride`, `format`, `size`, `status` | 出 | 行字节数（w*3）、`HTFG_SCREEN_FORMAT_RGB888`、帧字节数（w*h*3）、预留 0 |
+
+- **校验**：`x<W, y<H, x+w≤W, y+h≤H`（W/H = 当前 CRTC `adjusted_mode`），越界 `-EINVAL`，不静默裁剪。
+- **内存（固定上限）**：首次抓帧按屏幕模式一次性分配 2 × 全屏 GEM（vendor 双缓冲乒乓）+ 1 × 全屏 PPM（vmalloc），驱动生命周期内不释放、不随区域变化重分配；首次 enable 时 vendor 自己分配的 128 宽 stock 缓冲保留不释放（防在途 WDMA UAF）。
+- **机制**：`cwb_info = *(void **)((char *)crtc + 0x1388)`（vendor mediatek-drm.ko 反汇编核对，`sizeof(mtk_cwb_info)=0xB0`）。每次抓帧把 `buffer[0/1].dst_roi` 设为请求矩形；vendor 的 `_mtk_crtc_cwb_addon_module_connect()` 用它编程 WDMA `CLIP_COORD/CLIP_SIZE`（源画面裁剪窗口），`pitch=dst_roi.width*3`，`copy_buf()` 只把 `copy_w*copy_h*3` 字节拷到 user_buffer。抓帧序列：首次 enable 建 stock 缓冲 → 替换为全屏 GEM → enable + 200ms 预热 → `user_buffer=PPM` 武装一帧 → 最多 1200ms 等 `copy_done` → 始终 `enable(0)`。
+- **CFI**：vendor `copy_done` 规范类型 `void (void *, enum CWB_BUFFER_TYPE)`；回调同名枚举/签名，不得 `__nocfi`；反向调 vendor 函数指针的三个包装用 `__nocfi`。
+- **像素**：RGB888，vendor 内存序 B,G,R，`copy_done` 内按本帧 `w*h*3` 原地交换为 R,G,B；`SCREEN_READ` 限长本帧大小。
+- **身份门**：与其余 op 完全相同（生产仅 htai 证书）。
+- **依赖**：`0x1388` / `0xB0` / CFI 类型 / vendor 符号名只对当前 ROM 的 `mediatek-drm.ko` 有效；换 ROM/OTA 必须重新提取反汇编核对，否则不要启用。
+- **痕迹**：本驱动零 printk、无 proc/sysfs/debugfs/设备节点；抓帧时 vendor 显示驱动会打 root-only 的 `[DISP][capture]` 行（stock 行为，未改动）。
+- **reader/App**：reader 的 SCREEN API 只在包含 SCREEN 段的内核头（本仓库 `htfg.h`）下编译；App 传入 (x,y,w,h) 并读回 w*h*3 字节。
 
 ## 5. 构建
 

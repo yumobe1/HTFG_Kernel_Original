@@ -9,7 +9,7 @@
 - fake `/proc/config.gz`：`config_data.gz`/`config_data` 存在；无 KSU/SUSFS/KPM/BBG/HTFG 行；`IKCONFIG` 保留；`CHECKSUM` 不被误删；stock 模式下与 `baseline/stock.config.gz` **逐字节相同**（`cmp`）。
 - 最终 `Image` 内嵌 IKCONFIG（`IKCFG_ST`/`IKCFG_ED` 之间的 gzip）：stock 模式下与 `baseline/stock.config.gz` 逐字节相同；fast 模式至少不得含 `CONFIG_HTFG`。
 - `UTS_RELEASE` 精确等于 `5.10.236-android12-9-o-g38e2c85bc7af`，无 `+`/`-dirty`。
-- `System.map` 有 `htfg_kernel_entry`、无 `ksu_`；`drivers/htfg/htfg.o` 存在；`modules.builtin` 无 `htfg`。
+- `System.map` 有 `htfg_kernel_entry` + `htg_screen_capture`、无 `ksu_`；`drivers/htfg/htfg.o` 与 `htg_screen.o` 存在；`modules.builtin` 无 `htfg`。
 - `Image` 字符串：完整原厂 banner（`build-user@build-host`）、原厂 clang 串、`#1 SMP PREEMPT Mon Jan 12 09:35:58 UTC 2026`；无 `runner@`；无 `kernelsu/bakasu/ksu_htfg/ksu_susfs/htfg_prctl/config_ksu/config_kpm/config_susfs` 等强标记（不使用裸 `ksu`，避免 `CHECKSUM` 假阳性；也不在 Image 的压缩字节里查独立 `ksu`/`kpm`——压缩噪声会随机命中）。
 - kheaders：`kheaders_data.tar.xz` 成员名不含 `htfg`（不区分大小写），内容不含 `CONFIG_HTFG`；解压后再查 `kernelsu/bakasu/susfs/config_ksu/config_kpm/ksu_` 及独立 `ksu`/`kpm` 词；stock 模式还要求不出现 `CONFIG_MTK_OPLUS_THERMAL`（报告名已对齐为 stock 的 REALME）。
 - BTF：`.config` 关闭。
@@ -54,6 +54,12 @@ stock 模式的全量 diff 允许一个已知的源码漂移配对：`+CONFIG_MT
 - 安装 htai 签名的 `UI_Fetch_KM`（或 `NEW_AI_JiaoBen`），生产版不再走 uid 0/2000；`htfgctl` shell 失败是预期。
 - 跑 ⑤/⑥/触摸回归：`READ_MEM`/`FIND_PID`/`GET_VMAS`、`roots`、`dump`、`touch info/selftest/tap/swipe`。
 - 帧输出应与旧 root 内核同场帧逐字段一致（ABI 未变）。
+- **区域截屏回归（op 7/8/9）**：
+  - 全屏：`x=y=w=h=0` → 状态应为 `1080×2412 / 7,814,880 B`，PNG 与同场 `screencap` 白区逐像素一致；
+  - 区域：`0,0,200,200`、`100,300,400,500`、`880,2212,200,200`、奇数探针 `101,203,303,207` —— PNG 必须等于 `screencap` 的同区域裁剪（动态元素/文字抗锯齿除外），无错位/色偏/分块损坏；
+  - 负路径：越界矩形（如 `1070,2400,20,20`）→ `EINVAL`；`screenFree` 后读 → `EAGAIN`；
+  - 连续/变区域多次抓帧：正常；本驱动零 printk、无新增 `/proc`/`/sys` 条目（`adb shell ls` 抽查）；
+  - clean 内核无 root，`dmesg`/`vmallocinfo` 不可读；日志与内存面以构建期检查 + 既有 root 沙盒同路径证据为准。
 - 若先用 `DEBUG_TOOL_UID=true` 的调试内核 bring-up，验证完必须再刷 `DEBUG_TOOL_UID=false` 的生产内核；不要长期保留 uid 0/2000 通道。
 
 ## 6. 检测面记录

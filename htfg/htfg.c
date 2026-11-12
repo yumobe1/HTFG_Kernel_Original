@@ -79,6 +79,8 @@
 #include <linux/input/mt.h>
 #include <linux/htfg.h>
 
+#include "htg_screen.h"
+
 /* ABI 布局双端校验（用户态侧 htfgctl.c 里有相同断言） */
 static_assert(sizeof(struct htfg_op) == HTFG_OP_SIZE, "htfg_op size");
 static_assert(sizeof(struct htfg_vma) == HTFG_VMA_SIZE, "htfg_vma size");
@@ -86,6 +88,8 @@ static_assert(sizeof(struct htfg_touch_ev) == HTFG_TOUCH_EV_SIZE,
 	      "htfg_touch_ev size");
 static_assert(sizeof(struct htfg_touch_info) == HTFG_TOUCH_INFO_SIZE,
 	      "htfg_touch_info size");
+static_assert(sizeof(struct htfg_screen_info) == HTFG_SCREEN_INFO_SIZE,
+	      "htfg_screen_info size");
 
 /* FIND_PID：comm 前缀预筛的候选上限、兜底全量扫描的 pid 上限 */
 #define HTFG_FIND_CAND_MAX	64
@@ -1010,6 +1014,72 @@ out_put:
 	put_device(&idev->dev);
 }
 
+/* ============================================================ SCREEN（区域抓帧） */
+
+/*
+ * SCREEN_CAPTURE（op 7）：按入参矩形抓一帧（vendor CWB/WDMA）。
+ * 入：buf = struct htfg_screen_info 指针、len ≥ sizeof(*info)；
+ *     info->x/y/width/height 为区域（width/height 为 0 表示到屏幕边缘，
+ *     全 0 = 全屏）。
+ * 出：count = 帧字节数；info 的 width/height/stride/format/size 按实际
+ *     矩形填写。
+ * 错误码语义见 <linux/htfg.h> 的 SCREEN 段；本函数只负责用户态缓冲拷贝，
+ * 抓帧在 htg_screen.c 的互斥锁内串行。
+ */
+static void htfg_op_screen_capture(struct htfg_op *kop)
+{
+	struct htfg_screen_info info;
+	int ret;
+
+	if (!kop->buf || kop->len < sizeof(info)) {
+		kop->out = (uint32_t)-EINVAL;
+		return;
+	}
+	if (copy_from_user(&info, (void __user *)(uintptr_t)kop->buf,
+			   sizeof(info))) {
+		kop->out = (uint32_t)-EFAULT;
+		return;
+	}
+
+	ret = htg_screen_capture(&info);
+	if (ret) {
+		kop->out = (uint32_t)ret;
+		return;
+	}
+	if (copy_to_user((void __user *)(uintptr_t)kop->buf, &info,
+			 sizeof(info))) {
+		kop->out = (uint32_t)-EFAULT;
+		return;
+	}
+	kop->count = info.size;
+	kop->out = 0;
+}
+
+/* SCREEN_READ（op 8）：按偏移读回最近一帧（单次 ≤ HTFG_SCREEN_CHUNK_MAX）。 */
+static void htfg_op_screen_read(struct htfg_op *kop)
+{
+	uint32_t copied = 0;
+	int ret;
+
+	if (!kop->buf || !kop->len || kop->len > HTFG_SCREEN_CHUNK_MAX) {
+		kop->out = (uint32_t)-EINVAL;
+		return;
+	}
+
+	ret = htg_screen_read(kop->addr, (void __user *)(uintptr_t)kop->buf,
+			      kop->len, &copied);
+	kop->count = copied;
+	kop->out = (uint32_t)ret;
+}
+
+/* SCREEN_FREE（op 9）：使当前帧失效（内核缓冲不释放，防在途 UAF）。 */
+static void htfg_op_screen_free(struct htfg_op *kop)
+{
+	htg_screen_free();
+	kop->count = 0;
+	kop->out = 0;
+}
+
 /* ============================================== SIGN 身份：签名证书指纹固定
  * （certificate pinning；不验签名记录/内容摘要，见文件头 2026-10-06 说明） */
 
@@ -1733,6 +1803,7 @@ static int __init htfg_init(void)
 
 	for (i = 0; i < HTFG_VERIFY_SLOTS; i++)
 		INIT_WORK(&htfg_vreqs[i].work, htfg_verify_worker);
+	htg_screen_init();
 	return 0;
 }
 device_initcall(htfg_init);
@@ -1820,6 +1891,15 @@ noinline long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
 			break;
 		case HTFG_OP_TOUCH_SEND:
 			htfg_op_touch_send(&kop);
+			break;
+		case HTFG_OP_SCREEN_CAPTURE:
+			htfg_op_screen_capture(&kop);
+			break;
+		case HTFG_OP_SCREEN_READ:
+			htfg_op_screen_read(&kop);
+			break;
+		case HTFG_OP_SCREEN_FREE:
+			htfg_op_screen_free(&kop);
 			break;
 		default:
 			kop.out = (uint32_t)-EINVAL;

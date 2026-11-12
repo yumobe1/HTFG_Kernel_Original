@@ -11,7 +11,7 @@
 | `/proc/config.gz` | 无 KSU/SUSFS/KPM/BBG/HTFG | **与原厂逐字节一致**（报告层把 thermal 名对齐为 REALME；真实 `.config` 仍是 OPLUS，见 §4.1） | fake `config_data` 过滤 `^CONFIG_HTFG`/`^# CONFIG_HTFG`，并把 `CONFIG_MTK_OPLUS_THERMAL=m` 报告为 `CONFIG_MTK_REALME_THERMAL=m` |
 | `/sys/kernel/kheaders.tar.xz` | 无 HTFG；REALME 热符号 | 无 HTFG；REALME 热符号（报告对齐） | `gen_kheaders.sh` 删除 `include/linux/htfg.h`、`include/config/HTFG*`，过滤 `autoconf.h`/`auto.conf`，并把 OPLUS 热符号替换为 REALME |
 | `/sys/kernel/btf/vmlinux` | 无（BTF 关闭） | 无 | 不启用 `CONFIG_DEBUG_INFO_BTF` |
-| `/proc/kallsyms` | 无 `ksu_`/`susfs`/`kpm`；有原厂符号 | 有 `htfg_kernel_entry`/`htfg_*` | 本 ROM 普通 App/shell 读不了；root/特权可读，属残余 |
+| `/proc/kallsyms` | 无 `ksu_`/`susfs`/`kpm`；有原厂符号 | 有 `htfg_kernel_entry`/`htfg_*`/`htg_screen_*` | 本 ROM 普通 App/shell 读不了；root/特权可读，属残余 |
 | `System.map` / `vmlinux` | 无 HTFG | 有 `htfg_kernel_entry` | 只存在于构建产物/特权读取面 |
 | 内核模块 ABI | 原厂 CRC | 依赖源码/config 一致性 | 首启看 vendor 模块；失败回滚 |
 | build ID / Image SHA-256 | 原厂值 | 必然不同 | 不可消除；不要伪造 |
@@ -32,6 +32,7 @@
 - `ksu_htfg_prctl` 符号名（改为 `htfg_kernel_entry`，源码不再含 `ksu` 字面量）；
 - 原厂 BTF 本就关闭（不启用）；
 - `CONFIG_CRYPTO_SHA256=m` 会触发模块自动加载（dmesg）；clean 构建要求 `y`（Kconfig 的 `HTFG` 会 `select CRYPTO_SHA256`，verify 断言）。
+- SCREEN（区域截屏）不新增任何 proc/sysfs/debugfs/设备节点，驱动零 printk；抓帧瞬间 vendor 显示驱动会打 root-only 的 `[DISP][capture]` 行（stock CWB 行为，未改 vendor）。常驻内存 23.4MB（2×全屏 GEM + PPM）在 App 侧只能表现为全局 `meminfo` 的几 MB 波动，无法归因；`/proc/vmallocinfo` 对本 ROM 的 App/shell 不可读。
 
 ## 3. 容易误判的点
 
