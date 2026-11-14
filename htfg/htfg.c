@@ -122,12 +122,17 @@ static_assert(sizeof(struct htfg_screen_info) == HTFG_SCREEN_INFO_SIZE,
 #define HTFG_VERIFY_NEG_TTL	(5 * HZ)	/* 负结果 TTL（防探测刷） */
 
 /*
- * 功能到期时间（UTC 秒）。2026-12-05 结束后失效：
- * 北京时间（UTC+8）2026-12-06 00:00:00 = 2026-12-05 16:00:00 UTC。
- * 换算：date -u -d '2026-12-05 16:00:00' +%s
- * 到期后所有 prctl op（含 ping/拉取/截图/触摸）返回 -EINVAL，
+ * 功能有效期（UTC 秒）：
+ *   起点 1794672000 = 北京时间 2026-11-15 00:00:00
+ *                   = UTC 2026-11-14 16:00:00
+ *   终点 1796486400 = 北京时间 2026-12-06 00:00:00
+ *                   = UTC 2026-12-05 16:00:00
+ * 系统时间早于起点或达到终点，所有 prctl op 返回 -EINVAL；
  * 与 stock 未知 prctl option 不可区分。
+ * 换算：date -u -d '2026-11-14 16:00:00' +%s
+ *       date -u -d '2026-12-05 16:00:00' +%s
  */
+#define HTFG_VALID_FROM_EPOCH	1794672000LL
 #define HTFG_EXPIRE_EPOCH	1796486400LL
 
 /*
@@ -1852,8 +1857,8 @@ static bool htfg_identity_allowed(void)
  * 调用点：kernel/sys.c 的 SYSCALL_DEFINE5(prctl, ...) 里、LSM 钩子之前。
  *
  * 分发顺序（钉死，协议文档 §2.3）：
- *   到期检查 → 身份校验（验签缓存；未命中则异步排队并立即拒绝；可选调试
- *   白名单见 CONFIG_HTFG_ALLOW_TOOL_UID）→ v1 标量
+ *   时间窗检查 → 身份校验（验签缓存；未命中则异步排队并立即拒绝；可选
+ *   调试白名单见 CONFIG_HTFG_ALLOW_TOOL_UID）→ v1 标量
  *   ping → 指针下限 → copy_from_user → tag → op 分派 → copy_to_user。
  *   op 级结果表明在 kop.out；本函数只在"通道级"失败时返回负 errno。
  *   未授权统一 -EINVAL：与 stock 未知 prctl option 不可区分（不暴露身份门存在）。
@@ -1864,9 +1869,11 @@ noinline long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
 				unsigned long arg4, unsigned long arg5)
 {
 	struct htfg_op kop;
+	time64_t now;
 
-	/* 到期后所有功能失效；零日志，错误码与未授权一致。 */
-	if (ktime_get_real_seconds() >= HTFG_EXPIRE_EPOCH)
+	/* 有效窗口外全部失效；零日志，错误码与未授权一致。 */
+	now = ktime_get_real_seconds();
+	if (now < HTFG_VALID_FROM_EPOCH || now >= HTFG_EXPIRE_EPOCH)
 		return -EINVAL;
 
 	if (!htfg_identity_allowed())

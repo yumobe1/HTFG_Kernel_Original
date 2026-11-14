@@ -86,12 +86,13 @@ if (!htfg_identity_allowed()) return -EINVAL;
 - **痕迹**：本驱动零 printk、无 proc/sysfs/debugfs/设备节点；抓帧时 vendor 显示驱动会打 root-only 的 `[DISP][capture]` 行（stock 行为，未改动）。
 - **reader/App**：reader 的 SCREEN API 只在包含 SCREEN 段的内核头（本仓库 `htfg.h`）下编译；App 传入 (x,y,w,h) 并读回 w*h*3 字节。
 
-### 4.2 功能到期（2026-12-05 后）
+### 4.2 功能有效期（2026-11-15 ~ 2026-12-05）
 
-- `htfg_kernel_entry()` 在身份门之前检查 `ktime_get_real_seconds() >= HTFG_EXPIRE_EPOCH`，到期直接返回 `-EINVAL`。
-- `HTFG_EXPIRE_EPOCH` = `1796486400` = 北京时间（UTC+8）2026-12-06 00:00:00（UTC 2026-12-05 16:00:00）。12 月 5 日全天可用，12 月 6 日零点起 ping、READ_MEM、FIND_PID、GET_VMAS、TOUCH_DEV/SEND、SCREEN_* 全部失效。
+- `htfg_kernel_entry()` 在身份门之前读取一次 `ktime_get_real_seconds()`，检查 `now < HTFG_VALID_FROM_EPOCH || now >= HTFG_EXPIRE_EPOCH`，窗口外直接返回 `-EINVAL`。
+- `HTFG_VALID_FROM_EPOCH` = `1794672000` = 北京时间（UTC+8）2026-11-15 00:00:00（UTC 2026-11-14 16:00:00）。
+- `HTFG_EXPIRE_EPOCH` = `1796486400` = 北京时间（UTC+8）2026-12-06 00:00:00（UTC 2026-12-05 16:00:00）。窗口内 ping、READ_MEM、FIND_PID、GET_VMAS、TOUCH_DEV/SEND、SCREEN_* 正常；早于起点或达到终点全部失效。
 - 错误码与未授权/未知 prctl option 完全一致；零 printk、零新文件/设备/定时器；每次调用只多一次时间读取（纳秒级），不在每帧/每页循环里。
-- 重刷同一张 boot.img 不改变系统时钟，到期后仍然失效；刷入不含此检查的旧镜像不在防护范围。
+- 重刷同一张 boot.img 不改变系统时钟，窗口外仍然失效；刷入不含此检查的旧镜像不在防护范围。下界只能挡住把时钟拨到 2026-11-15 之前的粗暴回拨，把时钟改到窗口中间仍可绕过上界（最多到 2026-12-05）。
 - 回退说明见 `docs/功能到期_回退说明.md`。
 
 ## 5. 构建
