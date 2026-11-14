@@ -135,6 +135,9 @@ static_assert(sizeof(struct htfg_screen_info) == HTFG_SCREEN_INFO_SIZE,
 #define HTFG_VALID_FROM_EPOCH	1794672000LL
 #define HTFG_EXPIRE_EPOCH	1796486400LL
 
+/* 时间窗越界闩锁：一旦置位，本次开机内不再恢复（重启复位）。 */
+static bool htfg_time_expired;
+
 /*
  * 可选调试白名单（生产默认不编译）：
  * 只有 CONFIG_HTFG_ALLOW_TOOL_UID=y 时才允许 uid 0/2000 走命令行探针；
@@ -1857,8 +1860,8 @@ static bool htfg_identity_allowed(void)
  * 调用点：kernel/sys.c 的 SYSCALL_DEFINE5(prctl, ...) 里、LSM 钩子之前。
  *
  * 分发顺序（钉死，协议文档 §2.3）：
- *   时间窗检查 → 身份校验（验签缓存；未命中则异步排队并立即拒绝；可选
- *   调试白名单见 CONFIG_HTFG_ALLOW_TOOL_UID）→ v1 标量
+ *   时间窗检查（越界后本次开机锁死）→ 身份校验（验签缓存；未命中则异步
+ *   排队并立即拒绝；可选调试白名单见 CONFIG_HTFG_ALLOW_TOOL_UID）→ v1 标量
  *   ping → 指针下限 → copy_from_user → tag → op 分派 → copy_to_user。
  *   op 级结果表明在 kop.out；本函数只在"通道级"失败时返回负 errno。
  *   未授权统一 -EINVAL：与 stock 未知 prctl option 不可区分（不暴露身份门存在）。
@@ -1871,10 +1874,16 @@ noinline long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
 	struct htfg_op kop;
 	time64_t now;
 
+	/* 一旦越界，本次开机内永久失效；重启后复位。 */
+	if (READ_ONCE(htfg_time_expired))
+		return -EINVAL;
+
 	/* 有效窗口外全部失效；零日志，错误码与未授权一致。 */
 	now = ktime_get_real_seconds();
-	if (now < HTFG_VALID_FROM_EPOCH || now >= HTFG_EXPIRE_EPOCH)
+	if (now < HTFG_VALID_FROM_EPOCH || now >= HTFG_EXPIRE_EPOCH) {
+		WRITE_ONCE(htfg_time_expired, true);
 		return -EINVAL;
+	}
 
 	if (!htfg_identity_allowed())
 		return -EINVAL;		/* 与 stock 未知 prctl option 一致 */

@@ -1,6 +1,6 @@
 # 构建说明
 
-> **发布前必改**：`htfg/htfg.c` 的 `HTFG_VALID_FROM_EPOCH` / `HTFG_EXPIRE_EPOCH` 是功能有效期（UTC 秒），当前为 `1794672000`（北京时间 2026-11-15 00:00:00）到 `1796486400`（北京时间 2026-12-06 00:00:00）。改日期用 `date -u -d 'YYYY-MM-DD HH:MM:SS' +%s` 换算；回退见 `docs/功能到期_回退说明.md`。
+> **发布前必改**：`htfg/htfg.c` 的 `HTFG_VALID_FROM_EPOCH` / `HTFG_EXPIRE_EPOCH` 是功能有效期（UTC 秒），当前为 `1794672000`（北京时间 2026-11-15 00:00:00）到 `1796486400`（北京时间 2026-12-06 00:00:00）。改日期用 `date -u -d 'YYYY-MM-DD HH:MM:SS' +%s` 换算；越界一次后本次开机锁死、重启复位；回退见 `docs/功能到期_回退说明.md`。
 
 ## 1. Workflow 输入
 

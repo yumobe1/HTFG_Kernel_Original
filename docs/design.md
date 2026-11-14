@@ -88,7 +88,8 @@ if (!htfg_identity_allowed()) return -EINVAL;
 
 ### 4.2 功能有效期（2026-11-15 ~ 2026-12-05）
 
-- `htfg_kernel_entry()` 在身份门之前读取一次 `ktime_get_real_seconds()`，检查 `now < HTFG_VALID_FROM_EPOCH || now >= HTFG_EXPIRE_EPOCH`，窗口外直接返回 `-EINVAL`。
+- `htfg_kernel_entry()` 在身份门之前先查 `htfg_time_expired` 闩锁，再读取一次 `ktime_get_real_seconds()`，检查 `now < HTFG_VALID_FROM_EPOCH || now >= HTFG_EXPIRE_EPOCH`，窗口外直接返回 `-EINVAL`。
+- 越界闩锁：第一次检测到窗口外时置 `htfg_time_expired`；本次开机内即使时间回到窗口内也继续失败，重启后复位（仅内存，不写文件、无持久标记）。锁置位后只读一个 bool，不再读时间。
 - `HTFG_VALID_FROM_EPOCH` = `1794672000` = 北京时间（UTC+8）2026-11-15 00:00:00（UTC 2026-11-14 16:00:00）。
 - `HTFG_EXPIRE_EPOCH` = `1796486400` = 北京时间（UTC+8）2026-12-06 00:00:00（UTC 2026-12-05 16:00:00）。窗口内 ping、READ_MEM、FIND_PID、GET_VMAS、TOUCH_DEV/SEND、SCREEN_* 正常；早于起点或达到终点全部失效。
 - 错误码与未授权/未知 prctl option 完全一致；零 printk、零新文件/设备/定时器；每次调用只多一次时间读取（纳秒级），不在每帧/每页循环里。
