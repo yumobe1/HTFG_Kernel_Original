@@ -6,6 +6,8 @@
 
 2026-11-12 起新增 `SCREEN`（op 7/8/9，区域截屏）：复用 vendor mediatek-drm 的 CWB/WDMA 通路，按 (x,y,w,h) 只回写屏幕上的指定矩形；固定上限分配（首次按屏幕模式分配全屏缓冲，之后恒定），细节见 §4.1。
 
+2026-11-15 起新增 `CHARGE`（op 10，充电控制）：内核侧**无状态执行器**，查询/停止/恢复 vendor 充电栈的 MMI 用户开关（不是电量阈值）；不读电量、不做定时器/持久化，策略在 App。细节见 §4.3。
+
 与旧 root 方案的区别：
 
 - 不编译 KSU/SUSFS/KPM/BakaSU；不装管理器/模块；不保留 root 用户态；
@@ -15,10 +17,11 @@
 ## 2. 运行时链路
 
 1. App（htai 签名）经 `prctl(HTFG_PRCTL_MAGIC, op, ...)` 进 `htfg_kernel_entry`；
-2. op 1 = ping；op 2/3/4 = `READ_MEM`/`FIND_PID`/`GET_VMAS`；op 5/6 = `TOUCH_DEV`/`TOUCH_SEND`；op 7/8/9 = `SCREEN_CAPTURE`/`SCREEN_READ`/`SCREEN_FREE`（区域截屏）；
+2. op 1 = ping；op 2/3/4 = `READ_MEM`/`FIND_PID`/`GET_VMAS`；op 5/6 = `TOUCH_DEV`/`TOUCH_SEND`；op 7/8/9 = `SCREEN_CAPTURE`/`SCREEN_READ`/`SCREEN_FREE`（区域截屏）；op 10 = `CHARGE_CTRL`（充电控制）；
 3. 读内存走 present-only：`find_get_task_by_vpid` → `get_task_mm` → `mmap_read_lock` → `find_vma`/`follow_page(FOLL_GET|FOLL_FORCE)` → `kmap`/`memcpy` 到内核缓冲 → unlock → `copy_to_user` → `mmput`/`put_task_struct`；
 4. 触摸注入：`class_for_each_device` 定位真实触摸屏 `input_dev`（持引用、用完 `put_device`），`input_event()` 注入其管线；不注册 handler、不新建设备、不建 proc/sysfs；
-5. 失败统一 fail-closed：身份门未授权返回 `-EINVAL`（与 stock 未知 prctl option 不可区分）；冷验签投 `system_wq`，客户端短重试。
+5. 充电控制：按 DT `/soc/oplus_chg_core` 的 `oplus,chg_framework_v2` 选择 v2/v1；v2 调 `find_votable("CHG_DISABLE")` + `vote("MMI_CHG_VOTER", ...)`/`get_client_vote`，v1 调 `mmi_charging_enable()`/`oplus_chg_get_mmi_value()`（`g_charger_chip`）；不写 sysfs、无文件/定时器/持久化；
+6. 失败统一 fail-closed：身份门未授权返回 `-EINVAL`（与 stock 未知 prctl option 不可区分）；冷验签投 `system_wq`，客户端短重试。
 
 协议定义、结构体布局、字段偏移、App/reader 细节见旧项目：
 
@@ -94,11 +97,22 @@ if (!htfg_identity_allowed()) return -EINVAL;
 - 门闩**不单独定义变量**：占用验签缓存数组的保留末槽（`struct htfg_vslot.reserved`），避免时间功能新增 `htfg_time_expired` 之类的语义符号。`HTFG_VERIFY_CACHE_SLOTS = HTFG_VERIFY_SLOTS - 1`（7 个缓存槽 + 1 个保留槽）；`htfg_vreqs`/`htfg_init` 仍用 8 个工作槽。
 - 上界 `now >= HTFG_EXPIRE_EPOCH` 必置门闩；下界 `now < HTFG_VALID_FROM_EPOCH` 只有 `now >= HTFG_ROLLBACK_FLOOR_EPOCH`（`1767196800` = 北京时间 2026-01-01 00:00:00）才置门闩。RTC 未同步/掉电的 1970 等错误时钟只拒绝、不锁死，避免设备自锁到重启。
 - `HTFG_VALID_FROM_EPOCH` = `1794672000` = 北京时间（UTC+8）2026-11-15 00:00:00（UTC 2026-11-14 16:00:00）。
-- `HTFG_EXPIRE_EPOCH` = `1796486400` = 北京时间（UTC+8）2026-12-06 00:00:00（UTC 2026-12-05 16:00:00）。窗口内 ping、READ_MEM、FIND_PID、GET_VMAS、TOUCH_DEV/SEND、SCREEN_* 正常；早于起点或达到终点全部失效。
+- `HTFG_EXPIRE_EPOCH` = `1796486400` = 北京时间（UTC+8）2026-12-06 00:00:00（UTC 2026-12-05 16:00:00）。窗口内 ping、READ_MEM、FIND_PID、GET_VMAS、TOUCH_DEV/SEND、SCREEN_*、CHARGE_CTRL 正常；早于起点或达到终点全部失效。
 - 门闩本次开机内有效，重启后 BSS 清零复位；仅内存，不写文件、无持久标记。置位后每次调用只多读一个字节。
 - 错误码与未授权/未知 prctl option 完全一致；零 printk、零新文件/设备/定时器；授权调用每次多一次时间读取（纳秒级），不在每帧/每页循环里。
 - 重刷同一张 boot.img 不改变系统时钟，窗口外仍然失效；刷入不含此检查的旧镜像不在防护范围。下界挡住把时钟拨到 2026-11-15 之前的回拨（合理年份内），把时钟改到窗口中间仍可绕过上界（最多到 2026-12-05）。
-- 回退说明见 `docs/功能到期_回退说明.md`；回退补丁是**只回退时间功能**的补丁，截屏修复保留。
+- 回退说明见 `docs/功能到期_回退说明.md`；回退补丁是**只回退时间功能**的补丁，截屏修复与充电控制保留。
+
+### 4.3 CHARGE（充电控制，op 10）
+
+- 协议：`pid` = 命令（0 查询 / 1 停止 / 2 恢复）；`count` = 用户控制状态（1 允许 / 0 已禁止）；`out` = 0 或负 errno。
+- 内核无状态：不读电量/SOC、不做阈值/定时器/持久化；App 用 `BatteryManager` 决定策略并重复调用；重启后 App 重新下发。
+- v1/v2 选择：DT `/soc/oplus_chg_core` 的 `oplus,chg_framework_v2`（与 vendor 自己的逻辑一致）。v2：`CHG_DISABLE` votable 的 `MMI_CHG_VOTER` 客户端（`vote`/`get_client_vote`）；v1：`mmi_charging_enable(chip, 0/1)` / `oplus_chg_get_mmi_value()`（`g_charger_chip`）。
+- 语义：`count` 是 MMI 用户控制状态，不是最终有效充电状态；温控/满电/其他 voter 仍可覆盖实际充电。
+- 错误：`-EINVAL` 命令非法/时间窗过期；`-ENODEV` 选中路径不可用/未就绪（可重试）；vendor 负 errno 原样传播。
+- 暴露：无新文件/设备/定时器/cred 变更；不写 sysfs、无 VFS/SELinux；v1 路径有 vendor 自己的 `chg_err`/tracking（stock），v2 直接 vote 跳过 sysfs store 的 tracking MMS；v2 首次查询创建客户端（不投票）。
+- ROM 依赖：v2 符号/字符串、v1 函数/static 变量、DT 节点/属性；换 ROM/OTA 需重新核对，失败 fail-closed。
+- App 侧：任意动态策略（电量/时间/用户点击），最小调用见 `docs/charge-control.md`。
 
 ## 5. 构建
 
@@ -114,13 +128,13 @@ if (!htfg_identity_allowed()) return -EINVAL;
 
 - 零 printk、零 proc/sysfs 条目、零新设备、零定时器；
 - present-only，不 fault-in/换入；
-- 不写目标进程内存/文件（触摸注入是唯一副作用原语）；
+- 不写目标进程内存/文件（触摸注入与充电控制是副作用原语：前者写输入管线，后者写 vendor 充电开关；两者都不写文件）；
 - 不把 uid 0/2000 写进生产；
 - 不伪造 build ID/Image 哈希；
 - 残余检测面见 `docs/detection-surface.md`，不承诺“整机不可检测”。
 
 ## 7. 版本/维护
 
-- 协议/ABI 不变；`kernel/intree` 与 `htfg/` 是两份同源代码，本仓库是 clean 版真源；旧 root 项目仍保留自己的 `kernel/intree`，不要交叉覆盖。
+- 协议/ABI 不变（op 10/SCREEN 均为加法扩展，`struct htfg_op` 40 字节与 `HTFG_ABI_TAG` 未变）；`kernel/intree` 与 `htfg/` 是两份同源代码，本仓库是 clean 版真源；旧 root 项目仍保留自己的 `kernel/intree`，不要交叉覆盖。
 - 换 ROM/OTA：重新提取 `boot.img` 基线，更新 `baseline/`、`manifest/`、`offsets.json`（reader 侧另行处理），重跑 `htfg_verify`。
 - `CONFIG_HTFG_ALLOW_TOOL_UID` 只用于 bring-up；生产构建必须 false。
