@@ -93,7 +93,7 @@ App 的 `htfg.h` 副本需要同步本仓库 `htfg/htfg.h` 的 CHARGE 段（或�
 #include <linux/htfg.h>   /* App 内的同步副本 */
 
 /*
- * 返回 0 成功（*state = 1 允许 / 0 禁止）；负 errno 失败。
+ * 返回 0 成功（*state = 状态位：bit0 允许/禁止，bit1 屏蔽已装）；负 errno 失败。
  * 通道级 -EINVAL（冷验签）按 App 既有逻辑短重试。
  */
 int htfg_charge_ctrl(unsigned int cmd, int *state)

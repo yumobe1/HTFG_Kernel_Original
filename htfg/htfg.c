@@ -1397,6 +1397,7 @@ static int htfg_ps_scan(struct device *dev, void *data)
 	struct htfg_ps_shadow *shadow;
 	unsigned int i;
 
+	(void)data;
 	if (!psy || !psy->desc || !htfg_ps_is_charger_type(psy->desc->type))
 		return 0;
 	if (htfg_ps_shadow_count >= HTFG_PS_SLOT_MAX)
