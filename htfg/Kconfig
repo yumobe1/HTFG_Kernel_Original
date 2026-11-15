@@ -4,7 +4,7 @@
 
 config HTFG
 	bool "HTFG kernel-side channel"
-	depends on INPUT && DRM=y && KALLSYMS_ALL && OF
+	depends on INPUT && DRM=y && KALLSYMS_ALL && OF && POWER_SUPPLY
 	select CRYPTO_SHA256
 	default n
 	help
@@ -37,7 +37,9 @@ config HTFG
 	  framework (CHG_DISABLE votable / mmi_charging_enable).  The driver
 	  is a stateless executor: it does not read the battery, set a
 	  threshold, run a timer, or persist state; the app owns policy.
-	  Requires OF for the DT framework switch.
+	  After a set it only re-notifies battery/usb through the standard
+	  power_supply_changed() so BatteryService/SystemUI refresh; no file
+	  or timer is involved.  Requires OF and POWER_SUPPLY.
 
 	  If unsure, say N.
 

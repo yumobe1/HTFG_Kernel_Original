@@ -64,10 +64,11 @@ vendor 自己用 DT 节点 `/soc/oplus_chg_core` 的 `oplus,chg_framework_v2` �
 只改 `htfg/htfg.h`、`htfg/htfg.c`、`htfg/Kconfig`：
 
 - `htfg/htfg.c` 新增 `htfg_charge_*` 静态函数/数据、`__nocfi` 包装、`htfg_charge_lock` 互斥锁；
+- set 成功后对 `battery`/`usb` 调用标准 `power_supply_changed()`（取不到对象跳过），触发正常的 `ACTION_BATTERY_CHANGED`/uevent，让 BatteryService/SystemUI 刷新充电图标；通知不改变 op 返回值；
 - 用 `kallsyms_lookup_name()` 解析选中框架的 vendor 符号；成功才缓存，失败下次重试；
 - `of_find_node_by_path("/soc/oplus_chg_core")` + `of_property_read_bool(..., "oplus,chg_framework_v2")` 选择 v1/v2（内存读取，不读文件）；
 - 零 printk；无文件/设备/定时器/cred 切换；不写 sysfs；
-- `Kconfig` 的 `depends` 增加 `OF`（stock `CONFIG_OF=y`），help 增加 Step 7。
+- `Kconfig` 的 `depends` 增加 `OF && POWER_SUPPLY`（stock `CONFIG_OF=y`、`CONFIG_POWER_SUPPLY=y`），help 增加 Step 7。
 
 ## 5. 查询到底查什么
 
@@ -136,6 +137,7 @@ if (cap >= stopAt) {
 ## 7. 检测面与文件边界
 
 - **设备侧不写、不建、不改任何文件**：无 `/sys` 写、无 `/proc`/debugfs/设备节点、无 `/data`、无配置/分区/时钟；无脚本/模块/容器；无持久化标记。
+- set 后的 `power_supply_changed()` 只触发标准电源状态通知（正常 uevent/`ACTION_BATTERY_CHANGED`），不是 HTFG 自造的用户态痕迹；原厂 sysfs store 同样会通知。普通 App 只看到电池/充电状态变化，无法归因到 HTFG。
 - DT 读取是内存操作；vendor 状态在内存，重启/模块重载复位。
 - HTFG 本身零 printk；v2 直接 `vote` 跳过 sysfs store 的 tracking MMS；v1 路径（DT 选中 v1 时）触发 vendor 自己的 `set mmi_chg`/`[OPLUS_CHG]` 日志与 tracking（stock sysfs 控制同样），不是 HTFG printk。
 - 普通 App：无新增 `/proc`/`/sys`/debugfs/设备/定时器/文件；无新 SELinux denial/audit；充电状态变化本身对 `BatteryManager` 可见（需求本身），但无法归因到 HTFG。
@@ -148,6 +150,7 @@ if (cap >= stopAt) {
 |---|---|---|
 | 查询默认 | op 10 `pid=0` | `count=1`；无错误 |
 | 停止 | `pid=1` | `count=0`；`dumpsys battery`/`BatteryManager` 显示 Not charging/电流趋 0/快充停止 |
+| 状态栏 | 停止/恢复后看状态栏 | 充电图标随状态变化（`power_supply_changed` 通知刷新；若仍不刷新，查 SystemUI/补 vendor 通知） |
 | 恢复 | `pid=2` | `count=1`；充电恢复 |
 | 回读 | 停止后再查询 | `count=0`；恢复后查询 `count=1` |
 | 拔插充电器 | 停止状态拔插 | 停止状态保持（vendor 状态）；恢复后正常充电 |
@@ -170,4 +173,5 @@ if (cap >= stopAt) {
 - v1 的 `unwakelock_chg==1` 会返回 `-EINVAL`（与非法命令同码）；按 op 级错误处理。
 - 无低电量保护、无重启持久化：由 App 策略负责；重启后必须重新下发。
 - vendor 模块 unload/reload 会使缓存的函数指针/votable 指针失效；正常充电模块不卸载，未处理。
+- `power_supply_changed()` 是标准通知；若 ColorOS SystemUI 仍不刷新（`mCharging`/`ChargeStateModel` 陈旧），需要再补 vendor `oplus_chg_global_event`/`charge_mode`（未纳入本次最小改动）。
 - 公开仓库/文档/commit 会暴露本功能和 vendor 依赖；root/特权可读 kallsyms/dmesg；不承诺整机不可检测。

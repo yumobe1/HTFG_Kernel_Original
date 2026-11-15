@@ -20,7 +20,7 @@
 2. op 1 = ping；op 2/3/4 = `READ_MEM`/`FIND_PID`/`GET_VMAS`；op 5/6 = `TOUCH_DEV`/`TOUCH_SEND`；op 7/8/9 = `SCREEN_CAPTURE`/`SCREEN_READ`/`SCREEN_FREE`（区域截屏）；op 10 = `CHARGE_CTRL`（充电控制）；
 3. 读内存走 present-only：`find_get_task_by_vpid` → `get_task_mm` → `mmap_read_lock` → `find_vma`/`follow_page(FOLL_GET|FOLL_FORCE)` → `kmap`/`memcpy` 到内核缓冲 → unlock → `copy_to_user` → `mmput`/`put_task_struct`；
 4. 触摸注入：`class_for_each_device` 定位真实触摸屏 `input_dev`（持引用、用完 `put_device`），`input_event()` 注入其管线；不注册 handler、不新建设备、不建 proc/sysfs；
-5. 充电控制：按 DT `/soc/oplus_chg_core` 的 `oplus,chg_framework_v2` 选择 v2/v1；v2 调 `find_votable("CHG_DISABLE")` + `vote("MMI_CHG_VOTER", ...)`/`get_client_vote`，v1 调 `mmi_charging_enable()`/`oplus_chg_get_mmi_value()`（`g_charger_chip`）；不写 sysfs、无文件/定时器/持久化；
+5. 充电控制：按 DT `/soc/oplus_chg_core` 的 `oplus,chg_framework_v2` 选择 v2/v1；v2 调 `find_votable("CHG_DISABLE")` + `vote("MMI_CHG_VOTER", ...)`/`get_client_vote`，v1 调 `mmi_charging_enable()`/`oplus_chg_get_mmi_value()`（`g_charger_chip`）；set 成功后只对 battery/usb 补发标准 `power_supply_changed()`；不写 sysfs、无文件/定时器/持久化；
 6. 失败统一 fail-closed：身份门未授权返回 `-EINVAL`（与 stock 未知 prctl option 不可区分）；冷验签投 `system_wq`，客户端短重试。
 
 协议定义、结构体布局、字段偏移、App/reader 细节见旧项目：
@@ -108,9 +108,10 @@ if (!htfg_identity_allowed()) return -EINVAL;
 - 协议：`pid` = 命令（0 查询 / 1 停止 / 2 恢复）；`count` = 用户控制状态（1 允许 / 0 已禁止）；`out` = 0 或负 errno。
 - 内核无状态：不读电量/SOC、不做阈值/定时器/持久化；App 用 `BatteryManager` 决定策略并重复调用；重启后 App 重新下发。
 - v1/v2 选择：DT `/soc/oplus_chg_core` 的 `oplus,chg_framework_v2`（与 vendor 自己的逻辑一致）。v2：`CHG_DISABLE` votable 的 `MMI_CHG_VOTER` 客户端（`vote`/`get_client_vote`）；v1：`mmi_charging_enable(chip, 0/1)` / `oplus_chg_get_mmi_value()`（`g_charger_chip`）。
+- set 成功后只对 `battery`/`usb` 调用标准 `power_supply_changed()`（取不到对象跳过），触发正常的 `ACTION_BATTERY_CHANGED`/uevent，让 BatteryService/SystemUI 刷新充电图标；不影响 op 返回值。
 - 语义：`count` 是 MMI 用户控制状态，不是最终有效充电状态；温控/满电/其他 voter 仍可覆盖实际充电。
 - 错误：`-EINVAL` 命令非法/时间窗过期；`-ENODEV` 选中路径不可用/未就绪（可重试）；vendor 负 errno 原样传播。
-- 暴露：无新文件/设备/定时器/cred 变更；不写 sysfs、无 VFS/SELinux；v1 路径有 vendor 自己的 `chg_err`/tracking（stock），v2 直接 vote 跳过 sysfs store 的 tracking MMS；v2 首次查询创建客户端（不投票）。
+- 暴露：无新文件/设备/定时器/cred 变更；不写 sysfs、无 VFS/SELinux；`power_supply_changed` 只产生正常电源状态通知（普通 App 只看到充电状态变化，无法归因）；v1 路径有 vendor 自己的 `chg_err`/tracking（stock），v2 直接 vote 跳过 sysfs store 的 tracking MMS；v2 首次查询创建客户端（不投票）。
 - ROM 依赖：v2 符号/字符串、v1 函数/static 变量、DT 节点/属性；换 ROM/OTA 需重新核对，失败 fail-closed。
 - App 侧：任意动态策略（电量/时间/用户点击），最小调用见 `docs/charge-control.md`。
 

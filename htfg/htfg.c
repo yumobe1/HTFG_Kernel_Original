@@ -90,6 +90,7 @@
 #include <linux/kallsyms.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/power_supply.h>
 #include <linux/htfg.h>
 
 #include "htg_screen.h"
@@ -1138,6 +1139,9 @@ static void htfg_op_screen_free(struct htfg_op *kop)
  * 全部是 vendor 模块的全局/静态符号（非 EXPORT_SYMBOL），由
  * kallsyms_lookup_name() 在首次调用时解析；失败不缓存、下次重试。
  * 零 printk；无文件/设备/定时器；vendor 自己的日志/tracking 不属于本驱动。
+ * set 成功后只对 battery/usb 补发标准 power_supply_changed（触发正常的
+ * ACTION_BATTERY_CHANGED/uevent，让 BatteryService/SystemUI 刷新充电图标；
+ * 不改文件/设备/定时器）。
  */
 
 struct votable;
@@ -1269,6 +1273,28 @@ static int htfg_charge_resolve(void)
 	return 0;
 }
 
+/*
+ * vendor 的 votable/MMI 设置不一定像原厂 sysfs store 那样通知 power_supply，
+ * BatteryService/SystemUI 可能仍显示旧充电图标。set 成功后对 battery/usb
+ * 补发一次标准通知；取不到对象直接跳过，不影响控制结果。
+ */
+static void htfg_charge_notify(void)
+{
+	struct power_supply *psy;
+
+	psy = power_supply_get_by_name("battery");
+	if (psy) {
+		power_supply_changed(psy);
+		power_supply_put(psy);
+	}
+
+	psy = power_supply_get_by_name("usb");
+	if (psy) {
+		power_supply_changed(psy);
+		power_supply_put(psy);
+	}
+}
+
 static int htfg_charge_ctrl(u32 cmd)
 {
 	struct votable *votable;
@@ -1304,6 +1330,7 @@ static int htfg_charge_ctrl(u32 cmd)
 					    cmd == HTFG_CHARGE_DISABLE, false);
 		if (ret)
 			goto out;
+		htfg_charge_notify();
 		v = htfg_charge_get_client_vote_call(htfg_charge.get_client_vote,
 						     votable,
 						     HTFG_CHG_MMI_VOTER);
@@ -1327,6 +1354,7 @@ static int htfg_charge_ctrl(u32 cmd)
 					  cmd == HTFG_CHARGE_ENABLE);
 	if (ret)
 		goto out;
+	htfg_charge_notify();
 	ret = htfg_charge_mmi_value_call(htfg_charge.mmi_value);
 
 out:

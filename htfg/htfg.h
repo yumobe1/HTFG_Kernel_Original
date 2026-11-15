@@ -281,6 +281,8 @@ struct htfg_screen_info {
  * 注意：count 是 MMI 用户控制状态，不是最终有效充电状态；温控/满电/
  * 其他 voter 仍可覆盖实际充电。v2 首次查询会创建 MMI_CHG_VOTER 客户端
  * （value 0/enabled=false，不投票、不改变充电；与厂商 sysfs show 同行为）。
+ * set 成功后内核只对 battery/usb 补发标准 power_supply_changed，触发正常的
+ * ACTION_BATTERY_CHANGED/uevent 供 BatteryService/SystemUI 刷新；不写文件。
  */
 #define HTFG_CHARGE_QUERY	0	/* pid = 0：查询当前用户控制状态 */
 #define HTFG_CHARGE_DISABLE	1	/* pid = 1：停止充电（MMI 开关置禁止） */

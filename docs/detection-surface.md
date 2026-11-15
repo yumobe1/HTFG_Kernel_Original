@@ -34,7 +34,7 @@
 - `CONFIG_CRYPTO_SHA256=m` 会触发模块自动加载（dmesg）；clean 构建要求 `y`（Kconfig 的 `HTFG` 会 `select CRYPTO_SHA256`，verify 断言）。
 - 2026-11-15 的时间门闩不再新增独立符号：占用 `htfg_vslots[]` 的保留末槽（`struct htfg_vslot.reserved`），`System.map`/`kallsyms` 中不再出现 `htfg_time_expired`；`htfg_verify.sh` 的成功日志也不再打印语义符号名（grep 检查不变）。既有 `htfg_kernel_entry`/`htg_screen_*` 仍保留（功能本身，见 §4 第 3 条）。
 - SCREEN（区域截屏）不新增任何 proc/sysfs/debugfs/设备节点，驱动零 printk；抓帧瞬间 vendor 显示驱动会打 root-only 的 `[DISP][capture]` 行（stock CWB 行为，未改 vendor）。常驻内存常规 23.4MB（2×全屏 GEM + 1×PPM），首次超时后第二 PPM +7.8MB（最坏 31.2MB）；在 App 侧只能表现为全局 `meminfo` 的几 MB 波动，无法归因；`/proc/vmallocinfo` 对本 ROM 的 App/shell 不可读。
-- CHARGE_CTRL（op 10，充电控制）不新增任何 proc/sysfs/debugfs/设备节点/定时器/文件；DT 读取（`of_find_node_by_path`/`of_property_read_bool`）是内存操作，不读文件、不走 VFS/SELinux。v2 路径直接 `vote`，跳过 vendor sysfs store 的 tracking MMS；v1 路径（DT 选中 v1 时）触发 vendor 自己的 `set mmi_chg`/`[OPLUS_CHG]` 日志与 tracking（stock sysfs 控制同样），不是 HTFG printk。HTFG 自身零 printk。Image 新增 vendor 符号名与 DT 路径/属性字符串（root-only）、`System.map`/kallsyms 的 `htfg_charge_*` 本地符号（与既有 htf 符号同级）；公开仓库可见。vendor 状态在内存，重启/模块重载复位，无持久化。持有 htai 私钥 == 可控制充电（与读内存/触摸同级）。
+- CHARGE_CTRL（op 10，充电控制）不新增任何 proc/sysfs/debugfs/设备节点/定时器/文件；DT 读取（`of_find_node_by_path`/`of_property_read_bool`）是内存操作，不读文件、不走 VFS/SELinux。v2 路径直接 `vote`，跳过 vendor sysfs store 的 tracking MMS；v1 路径（DT 选中 v1 时）触发 vendor 自己的 `set mmi_chg`/`[OPLUS_CHG]` 日志与 tracking（stock sysfs 控制同样），不是 HTFG printk。HTFG 自身零 printk。set 成功后只对 battery/usb 补发标准 `power_supply_changed()`（正常 uevent/`ACTION_BATTERY_CHANGED`；原厂 sysfs store 同样通知；普通 App 只看到充电状态变化，无法归因；不是 HTFG 自造痕迹）。Image 新增 vendor 符号名与 DT 路径/属性字符串（root-only）、`System.map`/kallsyms 的 `htfg_charge_*` 本地符号（与既有 htf 符号同级）；公开仓库可见。vendor 状态在内存，重启/模块重载复位，无持久化。持有 htai 私钥 == 可控制充电（与读内存/触摸同级）。
 
 ## 3. 容易误判的点
 
