@@ -214,8 +214,10 @@ struct htfg_touch_info {	/* 144 字节 */
  * ------------------------------------------------------------------ SCREEN
  * 区域截屏（op 7/8/9）：vendor CWB/WDMA 只回写指定矩形，不抓全屏再裁。
  *
- * 内存：首次抓帧按 CRTC 当前模式（本机 1080×2412）一次性分配 2 × 全屏 GEM
- *       + 1 × PPM，常驻不释放；之后区域位置/大小变化不触发任何分配（固定上限）。
+ * 内存：首次抓帧按本机固定上限 1080×2412 一次性分配 2 × GEM + 1 × PPM；
+ *       第二 PPM 槽在首次超时后惰性分配（常规约 23.4MB，最坏约 31.2MB）。
+ *       两槽常驻不释放；之后区域位置/大小变化不触发任何分配（固定上限）。
+ *       当前 CRTC 模式超过 1080×2412 时 fail-closed -ENODEV。
  *
  * SCREEN_CAPTURE（op 7）：
  *   入：buf = struct htfg_screen_info 指针、len ≥ sizeof(*info)；
@@ -225,9 +227,14 @@ struct htfg_touch_info {	/* 144 字节 */
  *       status 预留为 0。
  *   校验：x < W、y < H、x+w ≤ W、y+h ≤ H（W/H = 当前 CRTC 显示模式），
  *       越界直接 -EINVAL，不静默裁剪。
- *   错误：-ENODEV（符号/CRTC/屏幕不可用）、-EINVAL（区域越界或 vendor 布局
- *       校验失败）、-ENOMEM（GEM/PPM 分配失败）、-ETIMEDOUT（等待 copy_done
- *       超时）、-EIO（实际拷贝尺寸与矩形不符）、-EFAULT。
+ *   错误：-ENODEV（符号/CRTC/屏幕不可用或模式超过固定上限）、-EINVAL（区域
+ *       越界或 vendor 布局校验失败）、-ENOMEM（GEM/PPM 分配失败）、-ETIMEDOUT
+ *       （等待 copy_done 超时）、-EIO（实际拷贝尺寸与矩形不符）、-EAGAIN
+ *       （模式在分配后变化，或两个 PPM 槽都有在途拷贝；调用方重试）、-EFAULT。
+ *
+ * 注意：vendor 的 copy_done/copy_w/copy_h 只暴露尺寸、不暴露 x/y。改变矩形后
+ *       必须保证至少一次显示 commit，否则同尺寸换位可能回写旧位置（内核无法
+ *       判定）；不同尺寸换位无 commit 会被尺寸校验拒绝并最终 -ETIMEDOUT。
  *
  * SCREEN_READ（op 8）：按偏移读回最近一帧。
  *   入：addr = 帧内偏移、buf = 用户缓冲、len = 本次长度（≤ HTFG_SCREEN_CHUNK_MAX）；
