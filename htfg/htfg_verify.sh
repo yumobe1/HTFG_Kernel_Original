@@ -403,7 +403,7 @@ if [ -n "$SMAP" ] && [ -f "$SMAP" ]; then
     if grep -q 'ksu_' "$SMAP"; then
         die "System.map still contains ksu_ symbols"
     fi
-    echo "OK: System.map has htfg_kernel_entry + htg_screen_capture, no ksu_"
+    echo "OK: System.map has required HTFG entry points, no ksu_"
 elif [ -n "$VMLINUX" ] && [ -f "$VMLINUX" ]; then
     nm "$VMLINUX" 2>/dev/null | grep -qE '[[:space:]]htfg_kernel_entry$' || \
         die "vmlinux has no htfg_kernel_entry"
@@ -412,7 +412,7 @@ elif [ -n "$VMLINUX" ] && [ -f "$VMLINUX" ]; then
     if nm "$VMLINUX" 2>/dev/null | grep -q 'ksu_'; then
         die "vmlinux still contains ksu_ symbols"
     fi
-    echo "OK: vmlinux has htfg_kernel_entry + htg_screen_capture, no ksu_"
+    echo "OK: vmlinux has required HTFG entry points, no ksu_"
 elif [ -n "$OBJ" ] && [ -f "$OBJ" ]; then
     warn "no System.map/vmlinux; falling back to htfg.o existence"
 else

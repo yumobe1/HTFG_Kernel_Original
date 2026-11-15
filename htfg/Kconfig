@@ -4,7 +4,7 @@
 
 config HTFG
 	bool "HTFG kernel-side channel"
-	depends on INPUT
+	depends on INPUT && DRM && KALLSYMS_ALL
 	select CRYPTO_SHA256
 	default n
 	help
@@ -26,6 +26,10 @@ config HTFG
 	  input device and inject touch events into its input-core pipeline
 	  (the only side-effect primitive; it writes no process memory and
 	  no files).
+
+	  Step 6 adds SCREEN_CAPTURE / SCREEN_READ / SCREEN_FREE (op 7/8/9):
+	  capture a screen rectangle through the vendor CWB/WDMA path on
+	  CRTC0 (requires DRM and KALLSYMS_ALL; no device node or file).
 
 	  If unsure, say N.
 
