@@ -1203,7 +1203,6 @@ struct htfg_charge_ops {
 	unsigned long chip_addr;
 	htfg_get_charger_fn get_charger;
 	htfg_enable_powerpath_fn enable_powerpath;
-	struct charger_device *charger_dev;
 	int cut_mode;
 };
 
@@ -1325,8 +1324,10 @@ static int htfg_charge_resolve(void)
 
 /*
  * 输入切断的兜底控制点（charger_class）：与充电框架 v1/v2 选择无关，
- * 模块在役即可解析。一次性解析并缓存（失败不缓存，下次调用重试）；
- * charger_dev 指针取自 class_find_device，vendor 自己同样常驻持有。
+ * 模块在役即可解析。只一次性解析函数地址并缓存（失败不缓存，下次调用
+ * 重试）；charger_device 指针不缓存——get_charger_by_name() 内部会
+ * get_device() 持一个引用，必须由调用者在用完后 put_device() 归还，
+ * 否则引用会常驻，成为内核里的持久差异。
  */
 static void htfg_charge_resolve_cut(void)
 {
@@ -1350,9 +1351,34 @@ static void htfg_charge_resolve_cut(void)
 		if (enable_powerpath.addr)
 			htfg_charge.enable_powerpath = enable_powerpath.fn;
 	}
-	if (!htfg_charge.charger_dev && htfg_charge.get_charger)
-		htfg_charge.charger_dev = htfg_charge_get_charger_call(
-			htfg_charge.get_charger, HTFG_CHG_PRIMARY_NAME);
+}
+
+/*
+ * 兜底开关充电器 power path：每次现取现还 charger_device。
+ * get_charger_by_name() 返回的对象已持一个 device 引用；
+ * charger_dev_enable_powerpath() 是同步实现（写寄存器后即返回，不会把
+ * 指针排进 workqueue），返回后立刻 put_device()，引用计数回到基线，
+ * 内核里不留常驻引用。struct charger_device 的首成员就是 struct device
+ * dev（MTK charger_class），故 (struct device *)chg 即 &chg->dev。
+ * 返回 enable_powerpath 的错误码；查找/解析失败返回 -ENODEV。
+ */
+static int htfg_charge_powerpath(bool en)
+{
+	struct charger_device *chg;
+	int ret;
+
+	if (!htfg_charge.get_charger || !htfg_charge.enable_powerpath)
+		return -ENODEV;
+
+	chg = htfg_charge_get_charger_call(htfg_charge.get_charger,
+					   HTFG_CHG_PRIMARY_NAME);
+	if (!chg)
+		return -ENODEV;
+
+	ret = htfg_charge_powerpath_call(htfg_charge.enable_powerpath, chg, en);
+	/* put_device 是内核内建函数，内建驱动直接调用（无需 kallsyms） */
+	put_device((struct device *)chg);
+	return ret;
 }
 
 /*
@@ -1362,7 +1388,8 @@ static void htfg_charge_resolve_cut(void)
  * power_supply 属性，与真拔线一致由 ONLINE 屏蔽负责）。
  *   v2 优先 WIRED_CHARGE_SUSPEND votable（vendor 回调禁 power path，
  *   并把 chip->charge_suspend 置位、联动把后续 ICL 压 0）；
- *   votable 不存在时退回 charger_dev_enable_powerpath(primary_chg, false)。
+ *   votable 不存在时退回 charger_dev_enable_powerpath(primary_chg, false)
+ *   （每次现取现还设备引用，见 htfg_charge_powerpath）。
  * 返回是否已切断；失败时保持已完成的 MMI 停充。
  */
 static bool htfg_charge_input_cut(void)
@@ -1392,14 +1419,10 @@ static bool htfg_charge_input_cut(void)
 	}
 
 	htfg_charge_resolve_cut();
-	if (htfg_charge.charger_dev && htfg_charge.enable_powerpath) {
-		ret = htfg_charge_powerpath_call(htfg_charge.enable_powerpath,
-						 htfg_charge.charger_dev,
-						 false);
-		if (ret == 0) {
-			htfg_charge.cut_mode = HTFG_CHG_CUT_POWERPATH;
-			return true;
-		}
+	ret = htfg_charge_powerpath(false);
+	if (ret == 0) {
+		htfg_charge.cut_mode = HTFG_CHG_CUT_POWERPATH;
+		return true;
 	}
 
 	htfg_charge.cut_mode = HTFG_CHG_CUT_NONE;
@@ -1424,10 +1447,7 @@ static bool htfg_charge_input_restore(void)
 						    false, 0, false);
 	} else if (htfg_charge.cut_mode == HTFG_CHG_CUT_POWERPATH) {
 		htfg_charge_resolve_cut();
-		if (htfg_charge.charger_dev && htfg_charge.enable_powerpath)
-			ret = htfg_charge_powerpath_call(
-				htfg_charge.enable_powerpath,
-				htfg_charge.charger_dev, true);
+		ret = htfg_charge_powerpath(true);
 	} else {
 		return true;
 	}

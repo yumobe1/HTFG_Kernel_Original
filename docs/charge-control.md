@@ -62,7 +62,7 @@ vendor 自己用 DT 节点 `/soc/oplus_chg_core` 的 `oplus,chg_framework_v2` �
 | 符号 | 全局函数 + static `g_charger_chip` | 全局 `find_votable`/`vote`/`get_client_vote`（非 EXPORT_SYMBOL） |
 | 输入切断 | 无框架内 votable → 走 charger_class 兜底 | `WIRED_CHARGE_SUSPEND` votable（`VOTE_SET_ANY`）的 `MMI_CHG_VOTER` 客户端 |
 
-输入切断在两种框架下共用兜底：`get_charger_by_name("primary_chg")` + `charger_dev_enable_powerpath(chg, false/true)`（MTK `charger_class`，`mt6375` 驱动实现为 buck 使能开关）。v2 优先投票 `WIRED_CHARGE_SUSPEND`：vendor 回调会禁 power path、置 `chip->charge_suspend`（后续 ICL 写入被联动压 0），恢复时还会自动重跑 ICL 选举。
+输入切断在两种框架下共用兜底：`get_charger_by_name("primary_chg")` + `charger_dev_enable_powerpath(chg, false/true)`（MTK `charger_class`，`mt6375` 驱动实现为 buck 使能开关）。`get_charger_by_name()` 内部会 `get_device()` 持一个 device 引用，因此每次调用都在返回后立即 `put_device()` 归还，**不缓存 `charger_device` 指针**——引用计数回到基线，内核里不留常驻差异（`put_device` 是内核内建函数，内建驱动直接调用，无需 kallsyms）。v2 优先投票 `WIRED_CHARGE_SUSPEND`：vendor 回调会禁 power path、置 `chip->charge_suspend`（后续 ICL 写入被联动压 0），恢复时还会自动重跑 ICL 选举。
 
 本机（OnePlus PGZ110 / Android 15 / PGZ110_15.0.0.1600）大概率 v2；v1 路径是给 v1 framework 的兼容。
 
@@ -71,7 +71,7 @@ vendor 自己用 DT 节点 `/soc/oplus_chg_core` 的 `oplus,chg_framework_v2` �
 只改 `htfg/htfg.h`、`htfg/htfg.c`、`htfg/Kconfig`：
 
 - `htfg/htfg.c` 新增 `htfg_charge_*` 静态函数/数据、`__nocfi` 包装、`htfg_charge_lock` 互斥锁；
-- **输入切断**（`htfg_charge_input_cut` / `htfg_charge_input_restore`）：v2 先 `find_votable("WIRED_CHARGE_SUSPEND")` 并以 `MMI_CHG_VOTER` 投 true（`VOTE_SET_ANY`）；投票失败或 votable 不存在时，`kallsyms_lookup_name` 解析 `get_charger_by_name`/`charger_dev_enable_powerpath`，取 `primary_chg` 后直接 `enable_powerpath(false)`。用枚举 `cut_mode` 记录生效方式（votable / powerpath / 无），恢复时按原路撤销；`count` bit2 由 `cut_mode` 得出；
+- **输入切断**（`htfg_charge_input_cut` / `htfg_charge_input_restore`）：v2 先 `find_votable("WIRED_CHARGE_SUSPEND")` 并以 `MMI_CHG_VOTER` 投 true（`VOTE_SET_ANY`）；投票失败或 votable 不存在时，`kallsyms_lookup_name` 解析 `get_charger_by_name`/`charger_dev_enable_powerpath`，由 `htfg_charge_powerpath()` 现取 `primary_chg`、调用 `enable_powerpath(false/true)`、再 `put_device()` 归还引用（不缓存指针）。用枚举 `cut_mode` 记录生效方式（votable / powerpath / 无），恢复时按原路撤销；`count` bit2 由 `cut_mode` 得出；
 - 新增 `htfg_ps_*` 上报屏蔽段：`class_for_each_device(power_supply_class, ...)` 枚举充电器类 psy（`MAINS`/`USB*`/`WIRELESS`），为每个 psy `kmemdup` 一份 `power_supply_desc`、把 `get_property` 换成 `htfg_ps_get_property`（只在该 psy 的 `ONLINE` 且 `current->mm` 非空时返回 0），停充时把 shadow 换进 `psy->desc`、恢复时换回原 desc；shadow 常驻不释放，避免恢复后的并发 UAF；
 - 只影响用户态读取；内核线程（vendor 充电栈/workqueue/uevent 构造）`current->mm` 为空，仍读真实值，避免干扰充电逻辑；
 - set 成功后对 `battery`/`usb` 调用标准 `power_supply_changed()`（取不到对象跳过），并逐个通知被替换的充电器 psy，触发正常的 `ACTION_BATTERY_CHANGED`/uevent；通知不改变 op 返回值；

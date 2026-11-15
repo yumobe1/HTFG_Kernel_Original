@@ -108,7 +108,7 @@ if (!htfg_identity_allowed()) return -EINVAL;
 - 协议：`pid` = 命令（0 查询 / 1 停止 / 2 恢复）；`count` bit0 = 用户控制状态（1 允许 / 0 已禁止），bit1 = 内核已把充电器 `ONLINE` 上报屏蔽为 0，bit2 = 内核已切断充电器输入（手机由电池供电）；`out` = 0 或负 errno。
 - 内核无状态：不读电量/SOC、不做阈值/定时器/持久化；App 用 `BatteryManager` 决定策略并重复调用；重启后 App 重新下发。
 - v1/v2 选择：DT `/soc/oplus_chg_core` 的 `oplus,chg_framework_v2`（与 vendor 自己的逻辑一致）。v2：`CHG_DISABLE` votable 的 `MMI_CHG_VOTER` 客户端（`vote`/`get_client_vote`）；v1：`mmi_charging_enable(chip, 0/1)` / `oplus_chg_get_mmi_value()`（`g_charger_chip`）。
-- **彻底停充两步**：① MMI 停充只让电池不充，手机仍由适配器供电、电量不降；② 再切断充电器输入——v2 优先 `WIRED_CHARGE_SUSPEND` votable（vendor 回调禁 power path、置 `charge_suspend` 并把后续 ICL 联动压 0），找不到 votable 时退回 `charger_dev_enable_powerpath(primary_chg, false)`（charger_class，框架无关）。切断后系统改由电池供电，电量真实下降；恢复时按记录的方式原路撤销并重新允许充电。
+- **彻底停充两步**：① MMI 停充只让电池不充，手机仍由适配器供电、电量不降；② 再切断充电器输入——v2 优先 `WIRED_CHARGE_SUSPEND` votable（vendor 回调禁 power path、置 `charge_suspend` 并把后续 ICL 联动压 0），找不到 votable 时退回 `charger_dev_enable_powerpath(primary_chg, false)`（charger_class，框架无关；每次现取现还 device 引用，不缓存指针）。切断后系统改由电池供电，电量真实下降；恢复时按记录的方式原路撤销并重新允许充电。
 - 停充同时做**上报屏蔽**：枚举 `power_supply_class` 的充电器类 psy（`MAINS`/`USB*`/`WIRELESS`），用 `kmemdup` 的 desc 替换 `get_property`，只在该 psy 的 `ONLINE` 且 `current->mm` 非空时返回 0；health HAL 读到“无充电器”，框架按真正拔线刷新（ColorOS 图标/动画、`BatteryManager` plugged/isCharging）。恢复时换回原 desc。只影响用户态读取，内核线程仍读真实值。
 - set 成功后对 `battery`/`usb` 调用标准 `power_supply_changed()`（取不到对象跳过），并逐个通知被替换的 psy，触发正常的 `ACTION_BATTERY_CHANGED`/uevent；不影响 op 返回值。
 - 语义：`count` bit0 是 MMI 用户控制状态，不是最终有效充电状态；温控/满电/其他 voter 仍可覆盖实际充电。bit2 表示输入切断控制点已生效（电量应下降）。
