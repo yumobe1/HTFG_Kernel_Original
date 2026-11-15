@@ -1,5 +1,5 @@
 diff --git a/htfg/htfg.c b/htfg/htfg.c
-index ac94d81..ea5765b 100644
+index ac94d81..7bb4249 100644
 --- a/htfg/htfg.c
 +++ b/htfg/htfg.c
 @@ -68,6 +68,7 @@
@@ -10,7 +10,13 @@ index ac94d81..ea5765b 100644
  #include <linux/spinlock.h>
  #include <linux/workqueue.h>
  #include <linux/init.h>
-@@ -120,6 +121,23 @@ static_assert(sizeof(struct htfg_screen_info) == HTFG_SCREEN_INFO_SIZE,
+@@ -116,10 +117,38 @@ static_assert(sizeof(struct htfg_screen_info) == HTFG_SCREEN_INFO_SIZE,
+ #define HTFG_PL_READ_MAX	(1 << 20)	/* packages.list 读取上限 */
+ #define HTFG_APK_SUB_MAX	512	/* /data/app 顶层 ~~* 子目录收集上限（实测 41 包） */
+ #define HTFG_APK_SUB_NAME	32	/* 子目录名缓冲（实际形如 ~~<16B base64>==，26 字符） */
+-#define HTFG_VERIFY_SLOTS	8	/* 验证缓存槽位（uid 表；多 App 并存留裕量） */
++#define HTFG_VERIFY_SLOTS	8	/* 验签槽位总数：7 个缓存 + 1 个保留末槽 */
++#define HTFG_VERIFY_CACHE_SLOTS	(HTFG_VERIFY_SLOTS - 1)	/* 末槽保留为运行期门闩 */
  #define HTFG_VERIFY_TTL		(10 * HZ)	/* 正结果 TTL：过期后下次调用重验 */
  #define HTFG_VERIFY_NEG_TTL	(5 * HZ)	/* 负结果 TTL（防探测刷） */
  
@@ -22,45 +28,128 @@ index ac94d81..ea5765b 100644
 + *                   = UTC 2026-12-05 16:00:00
 + * 系统时间早于起点或达到终点，所有 prctl op 返回 -EINVAL；
 + * 与 stock 未知 prctl option 不可区分。
++ *
++ * 下界回拨门闩的合理性下限：
++ *   1767196800 = 北京时间 2026-01-01 00:00:00
++ * 只有晚于该下限、但仍早于起点的时钟才视为“人为回拨”并置门闩；
++ * RTC 未同步/掉电（1970 等）只拒绝、不锁死，避免设备自锁到重启。
 + * 换算：date -u -d '2026-11-14 16:00:00' +%s
 + *       date -u -d '2026-12-05 16:00:00' +%s
++ *       date -u -d '2025-12-31 16:00:00' +%s
 + */
 +#define HTFG_VALID_FROM_EPOCH	1794672000LL
 +#define HTFG_EXPIRE_EPOCH	1796486400LL
++#define HTFG_ROLLBACK_FLOOR_EPOCH	1767196800LL
 +
-+/* 时间窗越界闩锁：一旦置位，本次开机内不再恢复（重启复位）。 */
-+static bool htfg_time_expired;
++/*
++ * 运行期门闩不单独定义变量：占用验签缓存数组的保留末槽
++ * （struct htfg_vslot.reserved），避免时间功能新增语义符号。
++ * 门闩只在本次开机内有效；重启后 BSS 清零自动复位。
++ */
 +
  /*
   * 可选调试白名单（生产默认不编译）：
   * 只有 CONFIG_HTFG_ALLOW_TOOL_UID=y 时才允许 uid 0/2000 走命令行探针；
-@@ -1842,8 +1860,8 @@ static bool htfg_identity_allowed(void)
+@@ -1675,10 +1704,15 @@ static bool htfg_verify_identity(u32 uid)
+ 	return ok;
+ }
+ 
+-/* 验证缓存：uid → 结论 + 过期时刻（uid 全局唯一，多用户/工作资料亦不撞） */
++/*
++ * 验证缓存：uid → 结论 + 过期时刻（uid 全局唯一，多用户/工作资料亦不撞）。
++ * 数组末槽（下标 HTFG_VERIFY_SLOTS-1）保留为运行期门闩，不参与缓存逻辑；
++ * 门闩只读写 reserved，避免时间功能新增独立语义符号。
++ */
+ struct htfg_vslot {
+ 	u32 uid;
+ 	u8 ok;
++	u8 reserved;
+ 	unsigned long expires;
+ };
+ 
+@@ -1692,7 +1726,7 @@ static int htfg_vslot_check(u32 uid)
+ 	int i;
+ 
+ 	spin_lock(&htfg_vslots_lock);
+-	for (i = 0; i < HTFG_VERIFY_SLOTS; i++) {
++	for (i = 0; i < HTFG_VERIFY_CACHE_SLOTS; i++) {
+ 		if (htfg_vslots[i].expires &&
+ 		    htfg_vslots[i].uid == uid &&
+ 		    time_before(jiffies, htfg_vslots[i].expires)) {
+@@ -1710,14 +1744,14 @@ static void htfg_vslot_store(u32 uid, bool ok)
+ 	int i;
+ 
+ 	spin_lock(&htfg_vslots_lock);
+-	for (i = 0; i < HTFG_VERIFY_SLOTS; i++) {
++	for (i = 0; i < HTFG_VERIFY_CACHE_SLOTS; i++) {
+ 		if (htfg_vslots[i].expires && htfg_vslots[i].uid == uid) {
+ 			idx = i;
+ 			break;
+ 		}
+ 	}
+ 	if (idx < 0) {
+-		for (i = 0; i < HTFG_VERIFY_SLOTS; i++) {
++		for (i = 0; i < HTFG_VERIFY_CACHE_SLOTS; i++) {
+ 			if (!htfg_vslots[i].expires) {
+ 				idx = i;
+ 				break;
+@@ -1726,7 +1760,7 @@ static void htfg_vslot_store(u32 uid, bool ok)
+ 	}
+ 	if (idx < 0) {			/* 全满：踢最早过期者 */
+ 		idx = 0;
+-		for (i = 1; i < HTFG_VERIFY_SLOTS; i++) {
++		for (i = 1; i < HTFG_VERIFY_CACHE_SLOTS; i++) {
+ 			if (time_before(htfg_vslots[i].expires,
+ 					htfg_vslots[idx].expires))
+ 				idx = i;
+@@ -1842,9 +1876,10 @@ static bool htfg_identity_allowed(void)
   * 调用点：kernel/sys.c 的 SYSCALL_DEFINE5(prctl, ...) 里、LSM 钩子之前。
   *
   * 分发顺序（钉死，协议文档 §2.3）：
 - *   身份校验（验签缓存；未命中则异步排队并立即拒绝；可选调试白名单见
 - *   CONFIG_HTFG_ALLOW_TOOL_UID）→ v1 标量
-+ *   时间窗检查（越界后本次开机锁死）→ 身份校验（验签缓存；未命中则异步
-+ *   排队并立即拒绝；可选调试白名单见 CONFIG_HTFG_ALLOW_TOOL_UID）→ v1 标量
-  *   ping → 指针下限 → copy_from_user → tag → op 分派 → copy_to_user。
+- *   ping → 指针下限 → copy_from_user → tag → op 分派 → copy_to_user。
++ *   门闩快速检查（已锁死则直接拒绝）→ 身份校验（验签缓存；未命中则异步
++ *   排队并立即拒绝；可选调试白名单见 CONFIG_HTFG_ALLOW_TOOL_UID）→ 时间窗
++ *   检查（越界置门闩）→ v1 标量 ping → 指针下限 → copy_from_user → tag →
++ *   op 分派 → copy_to_user。
   *   op 级结果表明在 kop.out；本函数只在"通道级"失败时返回负 errno。
   *   未授权统一 -EINVAL：与 stock 未知 prctl option 不可区分（不暴露身份门存在）。
-@@ -1854,6 +1872,18 @@ noinline long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
+  *
+@@ -1854,9 +1889,35 @@ noinline long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
  				unsigned long arg4, unsigned long arg5)
  {
  	struct htfg_op kop;
 +	time64_t now;
+ 
++	/* 已置门闩：本次开机内永久失效；重启后 BSS 清零复位。 */
++	if (READ_ONCE(htfg_vslots[HTFG_VERIFY_SLOTS - 1].reserved))
++		return -EINVAL;
 +
-+	/* 一旦越界，本次开机内永久失效；重启后复位。 */
-+	if (READ_ONCE(htfg_time_expired))
++	/*
++	 * 身份门在前：未授权调用者永远不能置门闩，也读不到时钟。
++	 * 与 stock 未知 prctl option 一致。
++	 */
+ 	if (!htfg_identity_allowed())
+-		return -EINVAL;		/* 与 stock 未知 prctl option 一致 */
 +		return -EINVAL;
 +
 +	/* 有效窗口外全部失效；零日志，错误码与未授权一致。 */
 +	now = ktime_get_real_seconds();
-+	if (now < HTFG_VALID_FROM_EPOCH || now >= HTFG_EXPIRE_EPOCH) {
-+		WRITE_ONCE(htfg_time_expired, true);
++	if (now >= HTFG_EXPIRE_EPOCH) {
++		/* 上界到期：必置门闩（之后把时钟拨回也要重启）。 */
++		WRITE_ONCE(htfg_vslots[HTFG_VERIFY_SLOTS - 1].reserved, 1);
++		return -EINVAL;
++	}
++	if (now < HTFG_VALID_FROM_EPOCH) {
++		/*
++		 * 下界：只有明显人为回拨（>= 2026-01-01 北京时间）才置门闩；
++		 * RTC 未同步/掉电的 1970 等错误时钟只拒绝、不锁死。
++		 */
++		if (now >= HTFG_ROLLBACK_FLOOR_EPOCH)
++			WRITE_ONCE(htfg_vslots[HTFG_VERIFY_SLOTS - 1].reserved, 1);
 +		return -EINVAL;
 +	}
  
- 	if (!htfg_identity_allowed())
- 		return -EINVAL;		/* 与 stock 未知 prctl option 一致 */
+ 	/* v1 标量兼容：行为与第 1 步完全一致 */
+ 	if (arg2 == HTFG_CMD_PING)

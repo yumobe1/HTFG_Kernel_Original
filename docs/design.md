@@ -76,11 +76,13 @@ if (!htfg_identity_allowed()) return -EINVAL;
 | `width`, `height` | 入/出 | 入：区域宽高；0 = 到屏幕右/下边缘（全 0 = 全屏）。出：实际宽高 |
 | `stride`, `format`, `size`, `status` | 出 | 行字节数（w*3）、`HTFG_SCREEN_FORMAT_RGB888`、帧字节数（w*h*3）、预留 0 |
 
-- **校验**：`x<W, y<H, x+w≤W, y+h≤H`（W/H = 当前 CRTC `adjusted_mode`），越界 `-EINVAL`，不静默裁剪。
-- **内存（固定上限）**：首次抓帧按屏幕模式一次性分配 2 × 全屏 GEM（vendor 双缓冲乒乓）+ 1 × 全屏 PPM（vmalloc），驱动生命周期内不释放、不随区域变化重分配；首次 enable 时 vendor 自己分配的 128 宽 stock 缓冲保留不释放（防在途 WDMA UAF）。
-- **机制**：`cwb_info = *(void **)((char *)crtc + 0x1388)`（vendor mediatek-drm.ko 反汇编核对，`sizeof(mtk_cwb_info)=0xB0`）。每次抓帧把 `buffer[0/1].dst_roi` 设为请求矩形；vendor 的 `_mtk_crtc_cwb_addon_module_connect()` 用它编程 WDMA `CLIP_COORD/CLIP_SIZE`（源画面裁剪窗口），`pitch=dst_roi.width*3`，`copy_buf()` 只把 `copy_w*copy_h*3` 字节拷到 user_buffer。抓帧序列：首次 enable 建 stock 缓冲 → 替换为全屏 GEM → enable + 预热（每 5ms 轮询 `copy_w/copy_h` 就绪即提前继续；200ms 上限回退，最坏等于旧的固定 200ms 死等）→ `user_buffer=PPM` 武装一帧 → 最多 1200ms 等 `copy_done` → 始终 `enable(0)`。
+- **校验**：`x<W, y<H, x+w≤W, y+h≤H`（W/H = 当前 CRTC `adjusted_mode`），越界 `-EINVAL`，不静默裁剪。当前模式超过本机固定上限 `1080×2412`（`HTG_SCREEN_MAX_W/H`）时 fail-closed `-ENODEV`。
+- **内存（固定上限）**：首次抓帧按 `1080×2412` 一次性分配 2 × 全屏上限 GEM（vendor 双缓冲乒乓）+ 1 × PPM（vmalloc）；第二 PPM 槽在首次超时后惰性分配（+7.8MB，最坏约 31.2MB，常规约 23.4MB）。两槽都不释放、不随区域/模式变化重分配；首次 enable 时 vendor 自己分配的 128 宽 stock 缓冲保留不释放（防在途 WDMA UAF）。
+- **机制**：`cwb_info = *(void **)((char *)crtc + 0x1388)`（vendor mediatek-drm.ko 反汇编核对，`sizeof(mtk_cwb_info)=0xB0`）。每次抓帧把 `buffer[0/1].dst_roi` 设为请求矩形；vendor 的 `_mtk_crtc_cwb_addon_module_connect()` 用它编程 WDMA `CLIP_COORD/CLIP_SIZE`（源画面裁剪窗口），`pitch=dst_roi.width*3`，`copy_buf()` 只把 `copy_w*copy_h*3` 字节拷到 user_buffer。抓帧序列：首次 enable 建 stock 缓冲 → 替换为全屏 GEM → enable + 预热（每 5ms 轮询 `copy_w/copy_h` 就绪即提前继续；200ms 上限回退）→ `user_buffer=PPM` 武装一帧 → 最多 1200ms 等 `copy_done` → 始终 `enable(0)`。
+- **并发/边界（2026-11-15 修复）**：`crtc->state` 在 `drm_modeset_lock` 下取快照；分配后再次校验模式，变化返回 `-EAGAIN`。`frame_len` 在容量校验后才生效，`SCREEN_READ` 以 `min(frame_len, ppm_len)` 限界；prepare/capture 失败清 `frame_valid`。PPM 两槽各带 `inflight` 标记，只有前一次回调已到达的槽才会被重新武装，迟到的 `copy_done` 不会完成下一帧；两槽都在途时 `-EAGAIN`。
 - **CFI**：vendor `copy_done` 规范类型 `void (void *, enum CWB_BUFFER_TYPE)`；回调同名枚举/签名，不得 `__nocfi`；反向调 vendor 函数指针的三个包装用 `__nocfi`。
-- **像素**：RGB888，vendor 内存序 B,G,R，`copy_done` 内按本帧 `w*h*3` 原地交换为 R,G,B；`SCREEN_READ` 限长本帧大小。
+- **像素**：RGB888，vendor 内存序 B,G,R，`copy_done` 内按本帧 `w*h*3`（且不超过 `ppm_len`）原地交换为 R,G,B；`SCREEN_READ` 限长本帧大小。
+- **同尺寸换位限制**：vendor 的 `copy_done`/`copy_w/copy_h` 只暴露尺寸，不暴露 x/y；改变矩形后若没有新的显示 commit，`ubuf_px == write_done_px` 会放行旧位置的帧。内核无法判定，调用方必须在改矩形后保证至少一次显示 commit（测试页 ticker；生产 App 抓帧前触发重绘）。不同尺寸的换位无 commit 时会被尺寸校验拒绝并最终 `-ETIMEDOUT`，不会静默返回错帧。
 - **身份门**：与其余 op 完全相同（生产仅 htai 证书）。
 - **依赖**：`0x1388` / `0xB0` / CFI 类型 / vendor 符号名只对当前 ROM 的 `mediatek-drm.ko` 有效；换 ROM/OTA 必须重新提取反汇编核对，否则不要启用。
 - **痕迹**：本驱动零 printk、无 proc/sysfs/debugfs/设备节点；抓帧时 vendor 显示驱动会打 root-only 的 `[DISP][capture]` 行（stock 行为，未改动）。
@@ -88,13 +90,15 @@ if (!htfg_identity_allowed()) return -EINVAL;
 
 ### 4.2 功能有效期（2026-11-15 ~ 2026-12-05）
 
-- `htfg_kernel_entry()` 在身份门之前先查 `htfg_time_expired` 闩锁，再读取一次 `ktime_get_real_seconds()`，检查 `now < HTFG_VALID_FROM_EPOCH || now >= HTFG_EXPIRE_EPOCH`，窗口外直接返回 `-EINVAL`。
-- 越界闩锁：第一次检测到窗口外时置 `htfg_time_expired`；本次开机内即使时间回到窗口内也继续失败，重启后复位（仅内存，不写文件、无持久标记）。锁置位后只读一个 bool，不再读时间。
+- `htfg_kernel_entry()` 分发顺序：门闩快速检查 → 身份门 → 时间窗检查 → v1 ping/op；未授权调用在身份门直接返回，不能置门闩、也不读时钟。
+- 门闩**不单独定义变量**：占用验签缓存数组的保留末槽（`struct htfg_vslot.reserved`），避免时间功能新增 `htfg_time_expired` 之类的语义符号。`HTFG_VERIFY_CACHE_SLOTS = HTFG_VERIFY_SLOTS - 1`（7 个缓存槽 + 1 个保留槽）；`htfg_vreqs`/`htfg_init` 仍用 8 个工作槽。
+- 上界 `now >= HTFG_EXPIRE_EPOCH` 必置门闩；下界 `now < HTFG_VALID_FROM_EPOCH` 只有 `now >= HTFG_ROLLBACK_FLOOR_EPOCH`（`1767196800` = 北京时间 2026-01-01 00:00:00）才置门闩。RTC 未同步/掉电的 1970 等错误时钟只拒绝、不锁死，避免设备自锁到重启。
 - `HTFG_VALID_FROM_EPOCH` = `1794672000` = 北京时间（UTC+8）2026-11-15 00:00:00（UTC 2026-11-14 16:00:00）。
 - `HTFG_EXPIRE_EPOCH` = `1796486400` = 北京时间（UTC+8）2026-12-06 00:00:00（UTC 2026-12-05 16:00:00）。窗口内 ping、READ_MEM、FIND_PID、GET_VMAS、TOUCH_DEV/SEND、SCREEN_* 正常；早于起点或达到终点全部失效。
-- 错误码与未授权/未知 prctl option 完全一致；零 printk、零新文件/设备/定时器；每次调用只多一次时间读取（纳秒级），不在每帧/每页循环里。
-- 重刷同一张 boot.img 不改变系统时钟，窗口外仍然失效；刷入不含此检查的旧镜像不在防护范围。下界只能挡住把时钟拨到 2026-11-15 之前的粗暴回拨，把时钟改到窗口中间仍可绕过上界（最多到 2026-12-05）。
-- 回退说明见 `docs/功能到期_回退说明.md`。
+- 门闩本次开机内有效，重启后 BSS 清零复位；仅内存，不写文件、无持久标记。置位后每次调用只多读一个字节。
+- 错误码与未授权/未知 prctl option 完全一致；零 printk、零新文件/设备/定时器；授权调用每次多一次时间读取（纳秒级），不在每帧/每页循环里。
+- 重刷同一张 boot.img 不改变系统时钟，窗口外仍然失效；刷入不含此检查的旧镜像不在防护范围。下界挡住把时钟拨到 2026-11-15 之前的回拨（合理年份内），把时钟改到窗口中间仍可绕过上界（最多到 2026-12-05）。
+- 回退说明见 `docs/功能到期_回退说明.md`；回退补丁是**只回退时间功能**的补丁，截屏修复保留。
 
 ## 5. 构建
 

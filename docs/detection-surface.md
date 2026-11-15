@@ -11,7 +11,7 @@
 | `/proc/config.gz` | 无 KSU/SUSFS/KPM/BBG/HTFG | **与原厂逐字节一致**（报告层把 thermal 名对齐为 REALME；真实 `.config` 仍是 OPLUS，见 §4.1） | fake `config_data` 过滤 `^CONFIG_HTFG`/`^# CONFIG_HTFG`，并把 `CONFIG_MTK_OPLUS_THERMAL=m` 报告为 `CONFIG_MTK_REALME_THERMAL=m` |
 | `/sys/kernel/kheaders.tar.xz` | 无 HTFG；REALME 热符号 | 无 HTFG；REALME 热符号（报告对齐） | `gen_kheaders.sh` 删除 `include/linux/htfg.h`、`include/config/HTFG*`，过滤 `autoconf.h`/`auto.conf`，并把 OPLUS 热符号替换为 REALME |
 | `/sys/kernel/btf/vmlinux` | 无（BTF 关闭） | 无 | 不启用 `CONFIG_DEBUG_INFO_BTF` |
-| `/proc/kallsyms` | 无 `ksu_`/`susfs`/`kpm`；有原厂符号 | 有 `htfg_kernel_entry`/`htfg_*`/`htg_screen_*` | 本 ROM 普通 App/shell 读不了；root/特权可读，属残余 |
+| `/proc/kallsyms` | 无 `ksu_`/`susfs`/`kpm`；有原厂符号 | 有 `htfg_kernel_entry`/`htfg_*`/`htg_screen_*`；时间门闩不再新增 `htfg_time_expired`（复用验签缓存保留末槽，见 §2） | 本 ROM 普通 App/shell 读不了；root/特权可读，属残余 |
 | `System.map` / `vmlinux` | 无 HTFG | 有 `htfg_kernel_entry` | 只存在于构建产物/特权读取面 |
 | 内核模块 ABI | 原厂 CRC | 依赖源码/config 一致性 | 首启看 vendor 模块；失败回滚 |
 | build ID / Image SHA-256 | 原厂值 | 必然不同 | 不可消除；不要伪造 |
@@ -32,7 +32,8 @@
 - `ksu_htfg_prctl` 符号名（改为 `htfg_kernel_entry`，源码不再含 `ksu` 字面量）；
 - 原厂 BTF 本就关闭（不启用）；
 - `CONFIG_CRYPTO_SHA256=m` 会触发模块自动加载（dmesg）；clean 构建要求 `y`（Kconfig 的 `HTFG` 会 `select CRYPTO_SHA256`，verify 断言）。
-- SCREEN（区域截屏）不新增任何 proc/sysfs/debugfs/设备节点，驱动零 printk；抓帧瞬间 vendor 显示驱动会打 root-only 的 `[DISP][capture]` 行（stock CWB 行为，未改 vendor）。常驻内存 23.4MB（2×全屏 GEM + PPM）在 App 侧只能表现为全局 `meminfo` 的几 MB 波动，无法归因；`/proc/vmallocinfo` 对本 ROM 的 App/shell 不可读。
+- 2026-11-15 的时间门闩不再新增独立符号：占用 `htfg_vslots[]` 的保留末槽（`struct htfg_vslot.reserved`），`System.map`/`kallsyms` 中不再出现 `htfg_time_expired`；`htfg_verify.sh` 的成功日志也不再打印语义符号名（grep 检查不变）。既有 `htfg_kernel_entry`/`htg_screen_*` 仍保留（功能本身，见 §4 第 3 条）。
+- SCREEN（区域截屏）不新增任何 proc/sysfs/debugfs/设备节点，驱动零 printk；抓帧瞬间 vendor 显示驱动会打 root-only 的 `[DISP][capture]` 行（stock CWB 行为，未改 vendor）。常驻内存常规 23.4MB（2×全屏 GEM + 1×PPM），首次超时后第二 PPM +7.8MB（最坏 31.2MB）；在 App 侧只能表现为全局 `meminfo` 的几 MB 波动，无法归因；`/proc/vmallocinfo` 对本 ROM 的 App/shell 不可读。
 
 ## 3. 容易误判的点
 
@@ -49,9 +50,10 @@
    - **报告层已对齐**：fake `/proc/config.gz` 与 kheaders 把该符号报告为 stock 的 `CONFIG_MTK_REALME_THERMAL`，实测替换后 `/proc/config.gz` 与 baseline 逐字节相同（232546 字节、sha256 `7d939635...`）；`htfg_verify` 在 stock 模式下对 `config_data.gz` 和最终 Image 内嵌 IKCONFIG 都做逐字节 `cmp`。
    - **App 可见性（本 ROM 实测 SELinux 策略）**：`untrusted_app` 对 `config_gz` 是 **neverallow**，普通 App 读不到 `/proc/config.gz`；可读的是 `adbd`/`shell`/`dumpstate`/`system_server`/`gmscore_app`。`/proc/version` 也没有 `untrusted_app` 的 allow（App 只能走 uname()/`os.version`，内容与 stock 一致）；`/proc/kallsyms`、`/proc/cmdline`（0440 root:radio）、`dmesg`、`/sys/kernel/kheaders.tar.xz` 对 shell/App 均拒绝。
 2. **Image build ID/hash**：任何改动都无法与原厂一致；普通 App 读不到，root/特权可读。
-3. **`htfg_*` 符号**：本 ROM App/shell 读不了 `/proc/kallsyms`；root/特权可读。若威胁模型包含“设备上已有 root 的检测器”，这一项无解（除非改符号名/裁 KALLSYMS，但那会引入新的 config 差异）。
-4. **bootloader/TEE/AVB/Play Integrity**：不在本项目范围。
+3. **`htfg_*` 符号**：本 ROM App/shell 读不了 `/proc/kallsyms`；root/特权可读。2026-11-15 已消除时间功能新增的 `htfg_time_expired`（门闩并入验签缓存保留末槽）；既有 `htfg_kernel_entry`/`htg_screen_*` 仍是功能本身的符号。若威胁模型包含“设备上已有 root 的检测器”，这一项无解（除非整体改符号名/裁 KALLSYMS，但那会破坏 `htfg_verify.sh` 且不隐藏功能，本项目不做）。
+4. **bootloader/TEE/AVB/Play Integrity**：不在本项目范围（用户刷完自行上锁）。
 5. **fast 模式的 config 偏差**：fast 不应用 OPLUS fragments，`/proc/config.gz` 会与原厂不同；只能作为工程 fallback，不能当 stock 证明。
+6. **公开仓库/文档/commit**：GitHub 仓库为跑 CI 保持 public，源码、`docs/`、commit message 与回退补丁都写明时间窗常量与语义；能访问仓库的接收方可直接读到。这是确认的暴露面，代码层无法消除（除非私有化仓库/改写历史）；本次不处理。
 
 ## 5. 不做的事
 
