@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * HTFG —— 内核侧通道（第 2 步：ping + 读内存三原语；第 5 步：触摸查询/注入；
- *           第 6 步：区域截屏；2026-11-15：充电控制）
+ * HTFG —— 内核侧通道（第 2 步：ping + 读内存三原语；第 5 步：触摸查询/注入）
  *
  * 放置位置：内核树的 drivers/htfg/htfg.c
  *
@@ -14,17 +13,10 @@
  * 第 1 步的标量 ping 行为一字未改（协议 v1 兼容）。
  *
  * 2026-10-12（第 5 步）增补：TOUCH_DEV / TOUCH_SEND 两个 op（触摸屏查询与
- * 触摸事件注入，见下方 TOUCH 段）。**TOUCH_SEND 与 CHARGE_CTRL 是本通道的
- * 副作用原语**——TOUCH_SEND 只把事件注入真实触摸屏 input_dev 的事件管线
- * （与"App 直写 evdev 节点"经 input_inject_event 在输入核心处同一路径），
- * 不写任何进程内存、不写文件、不新建设备/进程/proc 条目。
- *
- * 2026-11-15 增补：CHARGE_CTRL（op 10）——查询/停止/恢复 vendor 充电栈的
- * MMI 用户开关。内核是无状态执行器：不读电量、不做阈值/定时器/持久化，
- * 策略在 App。v2 走 CHG_DISABLE votable 的 MMI_CHG_VOTER 客户端，v1 走
- * mmi_charging_enable()/g_charger_chip；DT 属性 oplus,chg_framework_v2
- * 选择 v1/v2（与 vendor 自己的逻辑一致）。本驱动零 printk，不建文件/
- * 设备/定时器，不写 sysfs。
+ * 触摸事件注入，见下方 TOUCH 段）。**TOUCH_SEND 是本通道首个带副作用的
+ * 原语**——它只把事件注入真实触摸屏 input_dev 的事件管线（与"App 直写
+ * evdev 节点"经 input_inject_event 在输入核心处同一路径），不写任何进程
+ * 内存、不写文件、不新建设备/进程/proc 条目。
  *
  * 2026-10-06（M2.3）增补：身份判据由「工具 uid 白名单」扩展为「工具 uid ∪
  * 内核 APK 签名证书指纹固定」——见 SIGN 段（内核直读调用者包的 base.apk、
@@ -49,9 +41,8 @@
  *     follow_page/kmap/memcpy} → unlock → copy_*_user → mmput → put_task_struct。
  *     绝不持 mmap 锁调用 copy_*_user——自读（pid == 自己）时缺页会递归请求同一把
  *     mmap 读锁而死锁；
- *   - 只读为主：除 TOUCH_SEND（触摸事件管线）与 CHARGE_CTRL（vendor 充电
- *     开关）这两个副作用原语外，全文件无 FOLL_WRITE、无对目标地址的任何
- *     写操作；
+ *   - 只读为主：除 TOUCH_SEND（唯一副作用原语，作用面仅限触摸屏事件管线）外，
+ *     全文件无 FOLL_WRITE、无对目标地址的任何写操作；
  *   - 身份门对外统一返回 -EINVAL（与 stock 未知 prctl option 不可区分）；冷验签在
  *     system_wq 里异步执行，调用者线程不做 override_creds/文件 I/O；
  *   - 所有函数 static、htfg_ 前缀；变量声明放块首（本树开 -Wdeclaration-after-statement）；
@@ -87,10 +78,6 @@
 #include <linux/device.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
-#include <linux/kallsyms.h>
-#include <linux/mutex.h>
-#include <linux/of.h>
-#include <linux/power_supply.h>
 #include <linux/htfg.h>
 
 #include "htg_screen.h"
@@ -1122,265 +1109,6 @@ static void htfg_op_screen_free(struct htfg_op *kop)
 	kop->out = 0;
 }
 
-/* ============================================================ CHARGE（充电控制） */
-
-/*
- * CHARGE_CTRL（op 10）：查询/停止/恢复 vendor 充电栈的 MMI 用户开关。
- * 内核是无状态执行器：不读电量、不做阈值/定时器/持久化；App 用
- * BatteryManager 决定策略后调用本 op。
- *
- * v1/v2 选择：与 vendor 一致读 DT 节点 /soc/oplus_chg_core 的
- * oplus,chg_framework_v2 属性（真 → v2，假/缺失 → v1）。选中后只走该
- * 框架，不“先试 v2 再回退 v1”。
- *   v2: find_votable("CHG_DISABLE") + vote("MMI_CHG_VOTER", ...) /
- *       get_client_vote("MMI_CHG_VOTER")；
- *   v1: mmi_charging_enable(chip, 0/1) / oplus_chg_get_mmi_value()，
- *       chip 取自 static g_charger_chip。
- * 全部是 vendor 模块的全局/静态符号（非 EXPORT_SYMBOL），由
- * kallsyms_lookup_name() 在首次调用时解析；失败不缓存、下次重试。
- * 零 printk；无文件/设备/定时器；vendor 自己的日志/tracking 不属于本驱动。
- * set 成功后只对 battery/usb 补发标准 power_supply_changed（触发正常的
- * ACTION_BATTERY_CHANGED/uevent，让 BatteryService/SystemUI 刷新充电图标；
- * 不改文件/设备/定时器）。
- */
-
-struct votable;
-
-typedef struct votable *(*htfg_find_votable_fn)(const char *name);
-typedef int (*htfg_vote_fn)(struct votable *votable, const char *client,
-			    bool enabled, int val, bool step);
-typedef int (*htfg_get_client_vote_fn)(struct votable *votable,
-				       const char *client);
-typedef int (*htfg_mmi_enable_fn)(void *chip, int val);
-typedef int (*htfg_mmi_value_fn)(void);
-
-#define HTFG_CHG_VOTABLE	"CHG_DISABLE"
-#define HTFG_CHG_MMI_VOTER	"MMI_CHG_VOTER"
-#define HTFG_CHG_DT_NODE	"/soc/oplus_chg_core"
-#define HTFG_CHG_DT_V2		"oplus,chg_framework_v2"
-
-struct htfg_charge_ops {
-	bool resolved;
-	bool framework_v2;
-	htfg_find_votable_fn find_votable;
-	htfg_vote_fn vote;
-	htfg_get_client_vote_fn get_client_vote;
-	htfg_mmi_enable_fn mmi_enable;
-	htfg_mmi_value_fn mmi_value;
-	unsigned long chip_addr;
-};
-
-static struct htfg_charge_ops htfg_charge;
-static DEFINE_MUTEX(htfg_charge_lock);
-
-static bool htfg_charge_framework_is_v2(void)
-{
-	struct device_node *np;
-	bool v2;
-
-	np = of_find_node_by_path(HTFG_CHG_DT_NODE);
-	if (!np)
-		return false;
-	v2 = of_property_read_bool(np, HTFG_CHG_DT_V2);
-	of_node_put(np);
-	return v2;
-}
-
-/*
- * __nocfi：被调方在 vendor 模块里，不在内建内核的 CFI 类型空间；这些
- * 包装是唯一调用 vendor 函数指针的位置（与 htg_screen.c 同款约定）。
- */
-static noinline __nocfi struct votable *
-htfg_charge_find_votable_call(htfg_find_votable_fn fn, const char *name)
-{
-	return fn(name);
-}
-
-static noinline __nocfi int
-htfg_charge_vote_call(htfg_vote_fn fn, struct votable *votable,
-		      const char *client, bool enabled, int val, bool step)
-{
-	return fn(votable, client, enabled, val, step);
-}
-
-static noinline __nocfi int
-htfg_charge_get_client_vote_call(htfg_get_client_vote_fn fn,
-				 struct votable *votable, const char *client)
-{
-	return fn(votable, client);
-}
-
-static noinline __nocfi int
-htfg_charge_mmi_enable_call(htfg_mmi_enable_fn fn, void *chip, int val)
-{
-	return fn(chip, val);
-}
-
-static noinline __nocfi int
-htfg_charge_mmi_value_call(htfg_mmi_value_fn fn)
-{
-	return fn();
-}
-
-static int htfg_charge_resolve(void)
-{
-	union {
-		unsigned long addr;
-		htfg_find_votable_fn fn;
-	} find_votable;
-	union {
-		unsigned long addr;
-		htfg_vote_fn fn;
-	} vote;
-	union {
-		unsigned long addr;
-		htfg_get_client_vote_fn fn;
-	} get_client_vote;
-	union {
-		unsigned long addr;
-		htfg_mmi_enable_fn fn;
-	} mmi_enable;
-	union {
-		unsigned long addr;
-		htfg_mmi_value_fn fn;
-	} mmi_value;
-
-	if (htfg_charge.resolved)
-		return 0;
-
-	htfg_charge.framework_v2 = htfg_charge_framework_is_v2();
-
-	if (htfg_charge.framework_v2) {
-		find_votable.addr = kallsyms_lookup_name("find_votable");
-		vote.addr = kallsyms_lookup_name("vote");
-		get_client_vote.addr = kallsyms_lookup_name("get_client_vote");
-		if (!find_votable.addr || !vote.addr || !get_client_vote.addr)
-			return -ENODEV;
-		htfg_charge.find_votable = find_votable.fn;
-		htfg_charge.vote = vote.fn;
-		htfg_charge.get_client_vote = get_client_vote.fn;
-	} else {
-		mmi_enable.addr = kallsyms_lookup_name("mmi_charging_enable");
-		mmi_value.addr = kallsyms_lookup_name("oplus_chg_get_mmi_value");
-		htfg_charge.chip_addr = kallsyms_lookup_name("g_charger_chip");
-		if (!mmi_enable.addr || !mmi_value.addr || !htfg_charge.chip_addr)
-			return -ENODEV;
-		htfg_charge.mmi_enable = mmi_enable.fn;
-		htfg_charge.mmi_value = mmi_value.fn;
-	}
-
-	htfg_charge.resolved = true;
-	return 0;
-}
-
-/*
- * vendor 的 votable/MMI 设置不一定像原厂 sysfs store 那样通知 power_supply，
- * BatteryService/SystemUI 可能仍显示旧充电图标。set 成功后对 battery/usb
- * 补发一次标准通知；取不到对象直接跳过，不影响控制结果。
- */
-static void htfg_charge_notify(void)
-{
-	struct power_supply *psy;
-
-	psy = power_supply_get_by_name("battery");
-	if (psy) {
-		power_supply_changed(psy);
-		power_supply_put(psy);
-	}
-
-	psy = power_supply_get_by_name("usb");
-	if (psy) {
-		power_supply_changed(psy);
-		power_supply_put(psy);
-	}
-}
-
-static int htfg_charge_ctrl(u32 cmd)
-{
-	struct votable *votable;
-	void *chip;
-	int v;
-	int ret;
-
-	mutex_lock(&htfg_charge_lock);
-
-	ret = htfg_charge_resolve();
-	if (ret)
-		goto out;
-
-	if (htfg_charge.framework_v2) {
-		votable = htfg_charge_find_votable_call(htfg_charge.find_votable,
-							HTFG_CHG_VOTABLE);
-		if (!votable) {
-			ret = -ENODEV;
-			goto out;
-		}
-
-		if (cmd == HTFG_CHARGE_QUERY) {
-			v = htfg_charge_get_client_vote_call(
-				htfg_charge.get_client_vote, votable,
-				HTFG_CHG_MMI_VOTER);
-			ret = (v < 0) ? v : !v;
-			goto out;
-		}
-
-		ret = htfg_charge_vote_call(htfg_charge.vote, votable,
-					    HTFG_CHG_MMI_VOTER,
-					    cmd == HTFG_CHARGE_DISABLE,
-					    cmd == HTFG_CHARGE_DISABLE, false);
-		if (ret)
-			goto out;
-		htfg_charge_notify();
-		v = htfg_charge_get_client_vote_call(htfg_charge.get_client_vote,
-						     votable,
-						     HTFG_CHG_MMI_VOTER);
-		ret = (v < 0) ? v : !v;
-		goto out;
-	}
-
-	/* v1 */
-	chip = READ_ONCE(*(void **)htfg_charge.chip_addr);
-	if (!chip) {
-		ret = -ENODEV;
-		goto out;
-	}
-
-	if (cmd == HTFG_CHARGE_QUERY) {
-		ret = htfg_charge_mmi_value_call(htfg_charge.mmi_value);
-		goto out;
-	}
-
-	ret = htfg_charge_mmi_enable_call(htfg_charge.mmi_enable, chip,
-					  cmd == HTFG_CHARGE_ENABLE);
-	if (ret)
-		goto out;
-	htfg_charge_notify();
-	ret = htfg_charge_mmi_value_call(htfg_charge.mmi_value);
-
-out:
-	mutex_unlock(&htfg_charge_lock);
-	return ret;
-}
-
-/* CHARGE_CTRL（op 10）：pid = 命令；count = 用户控制状态（1 允许 / 0 禁止）。 */
-static void htfg_op_charge_ctrl(struct htfg_op *kop)
-{
-	int ret;
-
-	if (kop->pid > HTFG_CHARGE_ENABLE) {
-		kop->out = (uint32_t)-EINVAL;
-		return;
-	}
-
-	ret = htfg_charge_ctrl(kop->pid);
-	if (ret < 0) {
-		kop->out = (uint32_t)ret;
-		return;
-	}
-	kop->count = (uint32_t)ret;
-	kop->out = 0;
-}
-
 /* ============================================== SIGN 身份：签名证书指纹固定
  * （certificate pinning；不验签名记录/内容摘要，见文件头 2026-10-06 说明） */
 
@@ -2233,9 +1961,6 @@ noinline long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
 			break;
 		case HTFG_OP_SCREEN_FREE:
 			htfg_op_screen_free(&kop);
-			break;
-		case HTFG_OP_CHARGE_CTRL:
-			htfg_op_charge_ctrl(&kop);
 			break;
 		default:
 			kop.out = (uint32_t)-EINVAL;

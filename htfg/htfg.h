@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * HTFG —— 内核侧通道 ABI 定义（协议 v2：ping + 读内存三原语 + 触摸 +
- *           区域截屏 + 充电控制）
+ * HTFG —— 内核侧通道 ABI 定义（协议 v2：ping + 读内存三原语 + 触摸查询/注入）
  *
  * 放置位置：内核树的 include/linux/htfg.h
  *
@@ -49,11 +48,10 @@
 #define HTFG_OP_FIND_PID	3	/* 按包名（argv[0] 精确匹配）找主进程 pid */
 #define HTFG_OP_GET_VMAS	4	/* 枚举目标进程的内存映射 */
 #define HTFG_OP_TOUCH_DEV	5	/* 查询触摸屏 input 设备信息（只读） */
-#define HTFG_OP_TOUCH_SEND	6	/* 注入触摸事件帧（副作用原语；另见 CHARGE_CTRL） */
+#define HTFG_OP_TOUCH_SEND	6	/* 注入触摸事件帧（本通道首个带副作用的原语） */
 #define HTFG_OP_SCREEN_CAPTURE	7	/* 按区域抓取一帧（CWB/WDMA，RGB888） */
 #define HTFG_OP_SCREEN_READ	8	/* 按偏移分块读回最近一帧 */
 #define HTFG_OP_SCREEN_FREE	9	/* 使当前帧失效（不释放缓冲） */
-#define HTFG_OP_CHARGE_CTRL	10	/* 查询/停止/恢复充电（无状态执行器） */
 
 /* ------------------------------------------------------------------ 上限 */
 #define HTFG_READ_MAX_LEN	(1024 * 1024)	/* READ_MEM 单次上限 1 MiB */
@@ -128,7 +126,7 @@
  */
 struct htfg_op {
 	uint32_t op;	/* 入：HTFG_OP_* */
-	uint32_t pid;	/* 入：目标 pid / CHARGE_CTRL 命令；出：FIND_PID 命中的 pid */
+	uint32_t pid;	/* 入：目标 pid；出：FIND_PID 命中的 pid */
 	uint64_t addr;	/* 入：READ_MEM 目标地址（目标进程地址空间） */
 	uint64_t buf;	/* 入：调用者缓冲区地址（本进程地址空间） */
 	uint32_t len;	/* 入：长度 / 容量（语义按 op，见上） */
@@ -261,32 +259,6 @@ struct htfg_screen_info {
 	uint32_t size;		/* 出：帧总字节数 = width * height * 3 */
 	uint32_t status;	/* 出：预留，当前 0 */
 };
-
-/*
- * ------------------------------------------------------------------ CHARGE
- * 充电控制（op 10）：vendor 充电栈的 MMI 用户开关（不是电量阈值）。
- *
- * 入：pid = 命令（HTFG_CHARGE_QUERY / DISABLE / ENABLE）。
- * 出：count = 当前用户控制状态（1 = 允许充电，0 = 已禁止）；out = 0 或负 errno。
- *
- * 内核是无状态执行器：不读电量、不做阈值/定时器/持久化；App 用
- * BatteryManager 决定策略后调用。v2/v1 由 DT 节点 /soc/oplus_chg_core 的
- * oplus,chg_framework_v2 属性选择（与 vendor 自己的逻辑一致）：
- *   v2: CHG_DISABLE votable 上的 MMI_CHG_VOTER 客户端（vote/get_client_vote）；
- *   v1: mmi_charging_enable()/oplus_chg_get_mmi_value()（g_charger_chip）。
- *
- * 错误：-EINVAL（命令非法/时间窗过期）、-ENODEV（选中路径不可用/未就绪，
- * 可重试）、vendor 返回的负 errno（-ENOMEM/-EIO 等）。
- *
- * 注意：count 是 MMI 用户控制状态，不是最终有效充电状态；温控/满电/
- * 其他 voter 仍可覆盖实际充电。v2 首次查询会创建 MMI_CHG_VOTER 客户端
- * （value 0/enabled=false，不投票、不改变充电；与厂商 sysfs show 同行为）。
- * set 成功后内核只对 battery/usb 补发标准 power_supply_changed，触发正常的
- * ACTION_BATTERY_CHANGED/uevent 供 BatteryService/SystemUI 刷新；不写文件。
- */
-#define HTFG_CHARGE_QUERY	0	/* pid = 0：查询当前用户控制状态 */
-#define HTFG_CHARGE_DISABLE	1	/* pid = 1：停止充电（MMI 开关置禁止） */
-#define HTFG_CHARGE_ENABLE	2	/* pid = 2：恢复充电（MMI 开关置允许） */
 
 #ifdef __KERNEL__
 long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,

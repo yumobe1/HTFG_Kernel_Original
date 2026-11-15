@@ -2,9 +2,7 @@
 
 只带 HTFG 的**无 root** 内核独立构建项目。目标设备：一加 Ace 竞速版（Android 15，GKI 5.10.236，原厂内核 `5.10.236-android12-9-o-g38e2c85bc7af`）。
 
-本项目与旧 `HT_Frame_Grab_Kernel_CC` 的 App/reader/协议 **ABI 完全一致**：`UI_Fetch_KM` / `NEW_AI_JiaoBen` 不需要改代码；变化只在内核侧——去掉 KSU / SUSFS / KPM / BakaSU 管理器 / SUSFS 模块 / root 用户态，只保留 HTFG 的 `READ_MEM` / `FIND_PID` / `GET_VMAS` / `TOUCH_DEV` / `TOUCH_SEND` / `SCREEN_CAPTURE` / `SCREEN_READ` / `SCREEN_FREE` / `CHARGE_CTRL`。
-
-区域截屏（op 7/8/9）见上级项目的 `docs/第6步_区域截屏.md`；充电控制（op 10）见本仓库 `docs/charge-control.md`（无状态执行器：App 决定策略，内核只查询/停止/恢复 MMI 用户开关）。
+本项目与旧 `HT_Frame_Grab_Kernel_CC` 的 App/reader/协议 **ABI 完全一致**：`UI_Fetch_KM` / `NEW_AI_JiaoBen` 不需要改代码；变化只在内核侧——去掉 KSU / SUSFS / KPM / BakaSU 管理器 / SUSFS 模块 / root 用户态，只保留 HTFG 的 `READ_MEM` / `FIND_PID` / `GET_VMAS` / `TOUCH_DEV` / `TOUCH_SEND`。
 
 > 状态：**仓库保持 public 进行云构建**。公开 runner 为 4 vCPU / 16 GiB；full LTO + KASAN 需要这个配置（私有 Free 计划只有 2 vCPU / 7.7 GiB，链接会被打挂，实测 63 分钟后在 `Build Kernel Stock` 被杀）。原厂 `boot.img` 被 `.gitignore` 排除，不随仓库上传。由用户自行构建、刷机、真机验证。
 
