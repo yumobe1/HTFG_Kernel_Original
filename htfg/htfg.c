@@ -33,6 +33,12 @@
  * “无充电器”，框架自然按真正拔线处理。只影响用户态读取，内核线程
  * （vendor 充电栈/workqueue/uevent）仍读真实值。
  *
+ * 2026-11-16 增补（第二轮）：停止充电改为“彻底停充”——在 MMI 停充之外
+ * 再切断充电器输入（v2 的 WIRED_CHARGE_SUSPEND votable，兜底
+ * charger_dev_enable_powerpath()），手机改由电池供电、电量开始下降；
+ * 只停 MMI 时手机仍由适配器供电。恢复时按原路撤销输入切断并重新允许
+ * 充电。状态位新增 bit2（HTFG_CHARGE_ST_INPUT_CUT）。
+ *
  * 2026-10-06（M2.3）增补：身份判据由「工具 uid 白名单」扩展为「工具 uid ∪
  * 内核 APK 签名证书指纹固定」——见 SIGN 段（内核直读调用者包的 base.apk、
  * 取 v2 签名块首张证书的 SHA-256 与编译期指纹比对；不限定包名，一钥多 App）。
@@ -1134,7 +1140,8 @@ static void htfg_op_screen_free(struct htfg_op *kop)
 /* ============================================================ CHARGE（充电控制） */
 
 /*
- * CHARGE_CTRL（op 10）：查询/停止/恢复 vendor 充电栈的 MMI 用户开关。
+ * CHARGE_CTRL（op 10）：查询/停止/恢复 vendor 充电栈的 MMI 用户开关，
+ * 并在停止时切断充电器输入（“彻底停充”：手机改由电池供电、电量下降）。
  * 内核是无状态执行器：不读电量、不做阈值/定时器/持久化；App 用
  * BatteryManager 决定策略后调用本 op。
  *
@@ -1145,6 +1152,10 @@ static void htfg_op_screen_free(struct htfg_op *kop)
  *       get_client_vote("MMI_CHG_VOTER")；
  *   v1: mmi_charging_enable(chip, 0/1) / oplus_chg_get_mmi_value()，
  *       chip 取自 static g_charger_chip。
+ * 停止时再切断输入：优先 v2 的 WIRED_CHARGE_SUSPEND votable（回调禁
+ * power path 并把 ICL 联动压 0）；找不到 votable 时退回 MTK charger_class
+ * 的 charger_dev_enable_powerpath()（框架无关）。只停 MMI 时手机仍由
+ * 适配器供电、电量不降；切断输入后系统改由电池供电。
  * 全部是 vendor 模块的全局/静态符号（非 EXPORT_SYMBOL），由
  * kallsyms_lookup_name() 在首次调用时解析；失败不缓存、下次重试。
  * 零 printk；无文件/设备/定时器；vendor 自己的日志/tracking 不属于本驱动。
@@ -1154,6 +1165,7 @@ static void htfg_op_screen_free(struct htfg_op *kop)
  */
 
 struct votable;
+struct charger_device;
 
 typedef struct votable *(*htfg_find_votable_fn)(const char *name);
 typedef int (*htfg_vote_fn)(struct votable *votable, const char *client,
@@ -1162,11 +1174,23 @@ typedef int (*htfg_get_client_vote_fn)(struct votable *votable,
 				       const char *client);
 typedef int (*htfg_mmi_enable_fn)(void *chip, int val);
 typedef int (*htfg_mmi_value_fn)(void);
+typedef struct charger_device *(*htfg_get_charger_fn)(const char *name);
+typedef int (*htfg_enable_powerpath_fn)(struct charger_device *chg_dev,
+					bool en);
 
 #define HTFG_CHG_VOTABLE	"CHG_DISABLE"
+#define HTFG_CHG_SUSPEND_VOTABLE	"WIRED_CHARGE_SUSPEND"
+#define HTFG_CHG_PRIMARY_NAME	"primary_chg"
 #define HTFG_CHG_MMI_VOTER	"MMI_CHG_VOTER"
 #define HTFG_CHG_DT_NODE	"/soc/oplus_chg_core"
 #define HTFG_CHG_DT_V2		"oplus,chg_framework_v2"
+
+/* 输入切断方式：记录当前是哪种控制点在生效，恢复时按原路撤销。 */
+enum htfg_charge_cut_mode {
+	HTFG_CHG_CUT_NONE = 0,
+	HTFG_CHG_CUT_VOTABLE,		/* WIRED_CHARGE_SUSPEND 投票 */
+	HTFG_CHG_CUT_POWERPATH,		/* charger_class power path 直接关闭 */
+};
 
 struct htfg_charge_ops {
 	bool resolved;
@@ -1177,6 +1201,10 @@ struct htfg_charge_ops {
 	htfg_mmi_enable_fn mmi_enable;
 	htfg_mmi_value_fn mmi_value;
 	unsigned long chip_addr;
+	htfg_get_charger_fn get_charger;
+	htfg_enable_powerpath_fn enable_powerpath;
+	struct charger_device *charger_dev;
+	int cut_mode;
 };
 
 static struct htfg_charge_ops htfg_charge;
@@ -1231,6 +1259,19 @@ htfg_charge_mmi_value_call(htfg_mmi_value_fn fn)
 	return fn();
 }
 
+static noinline __nocfi struct charger_device *
+htfg_charge_get_charger_call(htfg_get_charger_fn fn, const char *name)
+{
+	return fn(name);
+}
+
+static noinline __nocfi int
+htfg_charge_powerpath_call(htfg_enable_powerpath_fn fn,
+			   struct charger_device *chg_dev, bool en)
+{
+	return fn(chg_dev, en);
+}
+
 static int htfg_charge_resolve(void)
 {
 	union {
@@ -1280,6 +1321,120 @@ static int htfg_charge_resolve(void)
 
 	htfg_charge.resolved = true;
 	return 0;
+}
+
+/*
+ * 输入切断的兜底控制点（charger_class）：与充电框架 v1/v2 选择无关，
+ * 模块在役即可解析。一次性解析并缓存（失败不缓存，下次调用重试）；
+ * charger_dev 指针取自 class_find_device，vendor 自己同样常驻持有。
+ */
+static void htfg_charge_resolve_cut(void)
+{
+	union {
+		unsigned long addr;
+		htfg_get_charger_fn fn;
+	} get_charger;
+	union {
+		unsigned long addr;
+		htfg_enable_powerpath_fn fn;
+	} enable_powerpath;
+
+	if (!htfg_charge.get_charger) {
+		get_charger.addr = kallsyms_lookup_name("get_charger_by_name");
+		if (get_charger.addr)
+			htfg_charge.get_charger = get_charger.fn;
+	}
+	if (!htfg_charge.enable_powerpath) {
+		enable_powerpath.addr =
+			kallsyms_lookup_name("charger_dev_enable_powerpath");
+		if (enable_powerpath.addr)
+			htfg_charge.enable_powerpath = enable_powerpath.fn;
+	}
+	if (!htfg_charge.charger_dev && htfg_charge.get_charger)
+		htfg_charge.charger_dev = htfg_charge_get_charger_call(
+			htfg_charge.get_charger, HTFG_CHG_PRIMARY_NAME);
+}
+
+/*
+ * 切断充电器输入（“彻底停充”）：只停 MMI 时电池不充，但手机仍由适配器
+ * 供电、电量不降；再切断输入后系统改由电池供电，电量开始下降。USB 数据
+ * 只依赖 VBUS 在线和 USB PHY，不受输入切断影响（health HAL 只看到
+ * power_supply 属性，与真拔线一致由 ONLINE 屏蔽负责）。
+ *   v2 优先 WIRED_CHARGE_SUSPEND votable（vendor 回调禁 power path，
+ *   并把 chip->charge_suspend 置位、联动把后续 ICL 压 0）；
+ *   votable 不存在时退回 charger_dev_enable_powerpath(primary_chg, false)。
+ * 返回是否已切断；失败时保持已完成的 MMI 停充。
+ */
+static bool htfg_charge_input_cut(void)
+{
+	struct votable *votable;
+	int ret;
+
+	if (htfg_charge.framework_v2) {
+		votable = htfg_charge_find_votable_call(htfg_charge.find_votable,
+							HTFG_CHG_SUSPEND_VOTABLE);
+		if (votable) {
+			ret = htfg_charge_vote_call(htfg_charge.vote, votable,
+						    HTFG_CHG_MMI_VOTER,
+						    true, 1, false);
+			if (ret == 0) {
+				htfg_charge.cut_mode = HTFG_CHG_CUT_VOTABLE;
+				return true;
+			}
+			/*
+			 * vote() 先记票再调回调；回调失败时票已留在表里。
+			 * 先撤销本次投票，避免兜底/后续恢复时残留 true 票。
+			 */
+			htfg_charge_vote_call(htfg_charge.vote, votable,
+					      HTFG_CHG_MMI_VOTER,
+					      false, 0, false);
+		}
+	}
+
+	htfg_charge_resolve_cut();
+	if (htfg_charge.charger_dev && htfg_charge.enable_powerpath) {
+		ret = htfg_charge_powerpath_call(htfg_charge.enable_powerpath,
+						 htfg_charge.charger_dev,
+						 false);
+		if (ret == 0) {
+			htfg_charge.cut_mode = HTFG_CHG_CUT_POWERPATH;
+			return true;
+		}
+	}
+
+	htfg_charge.cut_mode = HTFG_CHG_CUT_NONE;
+	return false;
+}
+
+/*
+ * 恢复充电器输入（与 htfg_charge_input_cut 配对）：按记录的方式原路
+ * 撤销。失败则保留 cut_mode 供下次恢复重试。返回是否已恢复。
+ */
+static bool htfg_charge_input_restore(void)
+{
+	struct votable *votable;
+	int ret = 0;
+
+	if (htfg_charge.cut_mode == HTFG_CHG_CUT_VOTABLE) {
+		votable = htfg_charge_find_votable_call(htfg_charge.find_votable,
+							HTFG_CHG_SUSPEND_VOTABLE);
+		if (votable)
+			ret = htfg_charge_vote_call(htfg_charge.vote, votable,
+						    HTFG_CHG_MMI_VOTER,
+						    false, 0, false);
+	} else if (htfg_charge.cut_mode == HTFG_CHG_CUT_POWERPATH) {
+		htfg_charge_resolve_cut();
+		if (htfg_charge.charger_dev && htfg_charge.enable_powerpath)
+			ret = htfg_charge_powerpath_call(
+				htfg_charge.enable_powerpath,
+				htfg_charge.charger_dev, true);
+	} else {
+		return true;
+	}
+
+	if (ret == 0)
+		htfg_charge.cut_mode = HTFG_CHG_CUT_NONE;
+	return ret == 0;
 }
 
 /*
@@ -1501,6 +1656,10 @@ static int htfg_charge_ctrl(u32 cmd)
 					    cmd == HTFG_CHARGE_DISABLE, false);
 		if (ret)
 			goto out;
+		if (cmd == HTFG_CHARGE_DISABLE)
+			htfg_charge_input_cut();
+		else
+			htfg_charge_input_restore();
 		htfg_ps_apply(cmd == HTFG_CHARGE_DISABLE);
 		htfg_charge_notify();
 		v = htfg_charge_get_client_vote_call(htfg_charge.get_client_vote,
@@ -1522,10 +1681,19 @@ static int htfg_charge_ctrl(u32 cmd)
 		goto out;
 	}
 
-	ret = htfg_charge_mmi_enable_call(htfg_charge.mmi_enable, chip,
-					  cmd == HTFG_CHARGE_ENABLE);
-	if (ret)
-		goto out;
+	if (cmd == HTFG_CHARGE_DISABLE) {
+		ret = htfg_charge_mmi_enable_call(htfg_charge.mmi_enable,
+						  chip, 0);
+		if (ret)
+			goto out;
+		htfg_charge_input_cut();
+	} else {
+		htfg_charge_input_restore();
+		ret = htfg_charge_mmi_enable_call(htfg_charge.mmi_enable,
+						  chip, 1);
+		if (ret)
+			goto out;
+	}
 	htfg_ps_apply(cmd == HTFG_CHARGE_DISABLE);
 	htfg_charge_notify();
 	ret = htfg_charge_mmi_value_call(htfg_charge.mmi_value);
@@ -1537,7 +1705,8 @@ out:
 
 /*
  * CHARGE_CTRL（op 10）：pid = 命令；count = 状态位
- * （bit0 用户控制状态 1 允许 / 0 禁止；bit1 内核已把 ONLINE 上报屏蔽为 0）。
+ * （bit0 用户控制状态 1 允许 / 0 禁止；bit1 内核已把 ONLINE 上报屏蔽为 0；
+ *   bit2 内核已切断充电器输入，手机由电池供电）。
  */
 static void htfg_op_charge_ctrl(struct htfg_op *kop)
 {
@@ -1558,6 +1727,8 @@ static void htfg_op_charge_ctrl(struct htfg_op *kop)
 	state = (u32)ret;
 	if (READ_ONCE(htfg_ps_masked))
 		state |= HTFG_CHARGE_ST_MASKED;
+	if (READ_ONCE(htfg_charge.cut_mode) != HTFG_CHG_CUT_NONE)
+		state |= HTFG_CHARGE_ST_INPUT_CUT;
 	kop->count = state;
 	kop->out = 0;
 }

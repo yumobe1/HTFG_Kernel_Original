@@ -275,6 +275,13 @@ struct htfg_screen_info {
  *   v2: CHG_DISABLE votable 上的 MMI_CHG_VOTER 客户端（vote/get_client_vote）；
  *   v1: mmi_charging_enable()/oplus_chg_get_mmi_value()（g_charger_chip）。
  *
+ * 停止是“彻底停充”两步：先停 MMI（电池不再充电），再切断充电器输入
+ *   v2: WIRED_CHARGE_SUSPEND votable（vendor 回调禁 power path，并联动
+ *       把后续 ICL 压 0）；
+ *   兜底: MTK charger_class 的 charger_dev_enable_powerpath(primary_chg,
+ *       false)（框架无关，votable 不存在时使用）。
+ * 切断输入后手机改由电池供电、电量下降；恢复时按原路撤销并重新允许充电。
+ *
  * 停止成功后，内核同时把充电器类 power_supply 的 ONLINE 在用户态读取时
  * 上报为 0 并 power_supply_changed()，health HAL 读到“无充电器”，系统
  * 按真正拔线刷新（ColorOS 图标/动画、BatteryManager plugged/isCharging）。
@@ -290,11 +297,12 @@ struct htfg_screen_info {
  * ACTION_BATTERY_CHANGED/uevent 供 BatteryService/SystemUI 刷新；不写文件。
  */
 #define HTFG_CHARGE_QUERY	0	/* pid = 0：查询当前用户控制状态 */
-#define HTFG_CHARGE_DISABLE	1	/* pid = 1：停止充电（MMI 开关置禁止） */
-#define HTFG_CHARGE_ENABLE	2	/* pid = 2：恢复充电（MMI 开关置允许） */
+#define HTFG_CHARGE_DISABLE	1	/* pid = 1：停止充电（MMI 禁止 + 切断充电器输入） */
+#define HTFG_CHARGE_ENABLE	2	/* pid = 2：恢复充电（恢复输入 + MMI 允许） */
 
-#define HTFG_CHARGE_ST_ALLOWED	0x1	/* count bit0：1 允许充电 / 0 已禁止 */
-#define HTFG_CHARGE_ST_MASKED	0x2	/* count bit1：内核已把 ONLINE 上报为 0 */
+#define HTFG_CHARGE_ST_ALLOWED		0x1	/* count bit0：1 允许充电 / 0 已禁止 */
+#define HTFG_CHARGE_ST_MASKED		0x2	/* count bit1：内核已把 ONLINE 上报为 0 */
+#define HTFG_CHARGE_ST_INPUT_CUT	0x4	/* count bit2：已切断充电器输入（手机由电池供电） */
 
 #ifdef __KERNEL__
 long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,

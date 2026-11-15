@@ -37,6 +37,9 @@ config HTFG
 	  framework (CHG_DISABLE votable / mmi_charging_enable).  The driver
 	  is a stateless executor: it does not read the battery, set a
 	  threshold, run a timer, or persist state; the app owns policy.
+	  Disabling charging also cuts the charger input so the phone runs on
+	  its battery (WIRED_CHARGE_SUSPEND votable, or
+	  charger_dev_enable_powerpath() through charger_class as fallback).
 	  While charging is disabled it also replaces the get_property of
 	  charger-type power_supply descriptors so that userspace reads of
 	  ONLINE return 0 (the vendor stack and workqueue contexts still see
