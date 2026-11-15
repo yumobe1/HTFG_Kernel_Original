@@ -4,7 +4,7 @@
 
 config HTFG
 	bool "HTFG kernel-side channel"
-	depends on INPUT && DRM=y && KALLSYMS_ALL
+	depends on INPUT && DRM=y && KALLSYMS_ALL && OF && POWER_SUPPLY
 	select CRYPTO_SHA256
 	default n
 	help
@@ -24,13 +24,26 @@ config HTFG
 
 	  Step 5 adds TOUCH_DEV / TOUCH_SEND (op 5/6): query the touchscreen
 	  input device and inject touch events into its input-core pipeline
-	  (the only side-effect primitive; it writes no process memory and
+	  (one of the side-effect primitives; it writes no process memory and
 	  no files).
 
 	  Step 6 adds SCREEN_CAPTURE / SCREEN_READ / SCREEN_FREE (op 7/8/9):
 	  capture a screen rectangle through the vendor CWB/WDMA path on
 	  CRTC0 (requires built-in DRM=y and KALLSYMS_ALL; no device node
 	  or file).
+
+	  Step 7 adds CHARGE_CTRL (op 10): query/disable/enable the vendor
+	  charger's MMI user switch through the DT-selected oplus charger
+	  framework (CHG_DISABLE votable / mmi_charging_enable).  The driver
+	  is a stateless executor: it does not read the battery, set a
+	  threshold, run a timer, or persist state; the app owns policy.
+	  While charging is disabled it also replaces the get_property of
+	  charger-type power_supply descriptors so that userspace reads of
+	  ONLINE return 0 (the vendor stack and workqueue contexts still see
+	  the real value), then re-notifies through power_supply_changed();
+	  the health HAL and the framework therefore behave as after a real
+	  unplug and no file or timer is involved.  Requires OF and
+	  POWER_SUPPLY.
 
 	  If unsure, say N.
 
