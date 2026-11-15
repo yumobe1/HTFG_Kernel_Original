@@ -22,7 +22,9 @@
  *     CLIP_SIZE（源画面上的裁剪窗口），pitch = dst_roi.width * 3，
  *     give_buf()/copy_buf() 只把 copy_w*copy_h*3 字节拷到 user_buffer。
  *     所以 GEM 缓冲只需保持全屏大小（固定上限），区域无需重新分配。
- *   - PPM 缓冲一次分配、驱动生命周期内不释放，避免在途 vendor memcpy UAF。
+ *   - PPM 采用固定上限槽位：第一槽首帧分配，第二槽首次超时才惰性分配；
+ *     两槽都不释放（避免在途 vendor memcpy UAF），并用每槽 inflight 标记
+ *     隔离迟到 copy_done，防止串帧。
  *   - 零 printk；不建任何设备节点 / proc / sysfs / debugfs 条目。
  */
 
@@ -46,6 +48,7 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_modeset_lock.h>
 
 #include "htg_screen.h"
 
@@ -69,6 +72,15 @@ static_assert(offsetof(struct mtk_cwb_info, funcs) == 0xA8,
 #define HTG_WARMUP_MS		200	/* 预热等待上限（轮询不到就绪时按老逻辑继续） */
 #define HTG_WARMUP_POLL_MS	5	/* 预热轮询间隔：copy_w/copy_h 就绪即提前继续 */
 
+/*
+ * 固定分配上限 = 本机面板最大模式（1080x2412）。与 vendor 0x1388 /
+ * 结构体布局一样，是 ROM 常量：换机型/面板必须同步更新并重新校准。
+ * 首帧按此上限一次性分配，之后不再随模式/区域重分配；当前模式超过
+ * 该上限时 fail-closed（-ENODEV），不按错误尺寸抓帧。
+ */
+#define HTG_SCREEN_MAX_W	1080
+#define HTG_SCREEN_MAX_H	2412
+
 typedef bool (*htg_cwb_enable_fn)(int en,
 				  const struct mtk_cwb_funcs *funcs,
 				  enum CWB_BUFFER_TYPE type);
@@ -78,6 +90,16 @@ typedef struct mtk_drm_gem_obj *(*htg_gem_create_fn)(struct drm_device *dev,
 typedef struct drm_framebuffer *(*htg_fb_create_fn)(struct drm_device *dev,
 						    const struct drm_mode_fb_cmd2 *mode,
 						    struct drm_gem_object *obj);
+
+/*
+ * PPM 拷贝槽：每槽独立 inflight 标记。只有前一次 vendor 回调已到达
+ * （inflight 已清除）的槽才会被重新武装；迟到的 copy_done 因此不可能
+ * 完成下一帧。第二槽在首次超时后惰性分配。
+ */
+struct htg_ppm_slot {
+	void *buf;
+	bool inflight;
+};
 
 struct htg_screen {
 	struct mutex lock;
@@ -95,10 +117,12 @@ struct htg_screen {
 	struct drm_framebuffer *full_fb[2];
 	void *full_kvaddr[2];
 	dma_addr_t full_dma[2];
-	/* PPM copy of the last frame; allocated once, never freed while alive. */
-	void *ppm;
-	size_t ppm_len;
-	/* Allocated framebuffer size (screen mode at first capture). */
+	/* PPM copies of the last frame; never freed while alive. */
+	struct htg_ppm_slot ppm[2];
+	size_t ppm_len;		/* 每槽容量（固定全屏上限） */
+	unsigned int ppm_cur;	/* 最近一次成功帧的槽 */
+	unsigned int ppm_arm;	/* 本次武装的槽 */
+	/* Allocated framebuffer size (fixed max cap). */
 	unsigned int width;
 	unsigned int height;
 	/* Current frame geometry (the requested rect). */
@@ -142,13 +166,33 @@ static void htg_swap_rb(u8 *buf, size_t len)
 static void htg_screen_copy_done(void *buffer, enum CWB_BUFFER_TYPE type)
 {
 	size_t len;
+	unsigned int idx;
+	void *cur;
+	int i;
+
+	/*
+	 * 先按 buffer 找到槽并清 inflight：迟到的回调也要释放它，
+	 * 否则该槽会永久隔离。
+	 */
+	for (i = 0; i < 2; i++) {
+		if (buffer == READ_ONCE(htg.ppm[i].buf)) {
+			WRITE_ONCE(htg.ppm[i].inflight, false);
+			break;
+		}
+	}
 
 	if (!READ_ONCE(htg.waiting))
 		return;
-	if (buffer != READ_ONCE(htg.ppm))
+	idx = READ_ONCE(htg.ppm_arm);
+	if (idx >= 2)
 		return;
-	len = READ_ONCE(htg.frame_len);
-	htg_swap_rb(htg.ppm, len);
+	cur = READ_ONCE(htg.ppm[idx].buf);
+	if (buffer != cur)
+		return;
+
+	len = min_t(size_t, READ_ONCE(htg.frame_len), READ_ONCE(htg.ppm_len));
+	if (cur && len)
+		htg_swap_rb(cur, len);
 	WRITE_ONCE(htg.waiting, false);
 	complete(&htg_copy_done);
 }
@@ -243,22 +287,44 @@ static int htg_pick_crtc(struct htg_screen *s)
 		return -ENODEV;
 	s->crtc = list_first_entry(&dev->mode_config.crtc_list,
 				   struct drm_crtc, head);
-	if (IS_ERR_OR_NULL(s->crtc))
+	/* vendor _mtk_crtc_cwb_addon_module_connect() 只对 CRTC0 生效 */
+	if (IS_ERR_OR_NULL(s->crtc) || drm_crtc_index(s->crtc) != 0)
 		return -ENODEV;
 	return 0;
 }
 
 static int htg_crtc_mode(struct htg_screen *s, unsigned int *w, unsigned int *h)
 {
-	struct drm_crtc_state *state = READ_ONCE(s->crtc->state);
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_crtc_state *state;
+	int ret;
 
-	if (!state || !state->active)
-		return -ENODEV;
-	if (!state->adjusted_mode.hdisplay || !state->adjusted_mode.vdisplay)
-		return -ENODEV;
+	/*
+	 * crtc->state 由 modeset 锁保护；并发 atomic commit 可能替换/释放
+	 * 旧 state，无锁解引用有 UAF 读风险。这里持锁取快照，出锁后只用
+	 * 局部 w/h，不再保留 state 指针。
+	 */
+	drm_modeset_acquire_init(&ctx, 0);
+	ret = drm_modeset_lock(&s->crtc->mutex, &ctx);
+	if (ret) {
+		drm_modeset_acquire_fini(&ctx);
+		return ret;
+	}
+
+	state = s->crtc->state;
+	if (!state || !state->active ||
+	    !state->adjusted_mode.hdisplay || !state->adjusted_mode.vdisplay) {
+		ret = -ENODEV;
+		goto out;
+	}
 	*w = state->adjusted_mode.hdisplay;
 	*h = state->adjusted_mode.vdisplay;
-	return 0;
+	ret = 0;
+
+out:
+	drm_modeset_unlock(&s->crtc->mutex);
+	drm_modeset_acquire_fini(&ctx);
+	return ret;
 }
 
 static struct mtk_cwb_info *htg_get_cwb_info(struct htg_screen *s)
@@ -282,13 +348,14 @@ static void htg_free_full_buffers(struct htg_screen *s)
 }
 
 /*
- * Fixed cap = full screen.  Allocated once on the first capture and never
- * reallocated: changing the capture rect only rewrites dst_roi, so memory
- * stays constant regardless of the region requested.
+ * Fixed cap = 本机面板最大模式（HTG_SCREEN_MAX_W x HTG_SCREEN_MAX_H）。
+ * 首帧一次性分配 2xGEM + 1xPPM；之后区域/模式变化只改 dst_roi，
+ * GEM/PPM 不再重分配。当前模式超过上限由 htg_prepare() 直接 -ENODEV。
  */
-static int htg_alloc_full_buffers(struct htg_screen *s, unsigned int w,
-				  unsigned int h)
+static int htg_alloc_full_buffers(struct htg_screen *s)
 {
+	const unsigned int w = HTG_SCREEN_MAX_W;
+	const unsigned int h = HTG_SCREEN_MAX_H;
 	struct drm_mode_fb_cmd2 mode = {0};
 	struct mtk_drm_gem_obj *gem;
 	struct drm_framebuffer *fb;
@@ -331,20 +398,35 @@ static int htg_alloc_full_buffers(struct htg_screen *s, unsigned int w,
 		s->full_dma[i] = gem->dma_addr;
 	}
 
-	s->width = w;
-	s->height = h;
 	s->ppm_len = size;
-	s->ppm = vmalloc(size);
-	if (!s->ppm) {
+	s->ppm[0].buf = vmalloc(size);
+	if (!s->ppm[0].buf) {
 		ret = -ENOMEM;
 		goto fail;
 	}
+	s->ppm[0].inflight = false;
+	s->width = w;
+	s->height = h;
 	return 0;
 
 fail:
 	htg_free_full_buffers(s);
 	s->ppm_len = 0;
 	return ret;
+}
+
+/* 第二 PPM 槽：只在首次超时后分配；容量与第一槽相同。 */
+static int htg_alloc_second_ppm(struct htg_screen *s)
+{
+	if (s->ppm[1].buf)
+		return 0;
+	if (!s->ppm_len)
+		return -ENOMEM;
+	s->ppm[1].buf = vmalloc(s->ppm_len);
+	if (!s->ppm[1].buf)
+		return -ENOMEM;
+	s->ppm[1].inflight = false;
+	return 0;
 }
 
 /*
@@ -376,8 +458,9 @@ static void htg_point_buffers(struct htg_screen *s)
 static int htg_prepare(struct htg_screen *s)
 {
 	struct mtk_cwb_info *info;
-	unsigned int w, h;
+	unsigned int w, h, w2, h2;
 	uint64_t x, y, rw, rh;
+	size_t frame_len;
 	int ret;
 
 	ret = htg_resolve_symbols(s);
@@ -394,6 +477,10 @@ static int htg_prepare(struct htg_screen *s)
 	if (ret)
 		return ret;
 
+	/* 固定分配上限：超过本机面板最大模式时 fail-closed。 */
+	if (w > HTG_SCREEN_MAX_W || h > HTG_SCREEN_MAX_H)
+		return -ENODEV;
+
 	/* Normalize and validate the requested rect against the live mode. */
 	x = s->rect_x;
 	y = s->rect_y;
@@ -402,12 +489,8 @@ static int htg_prepare(struct htg_screen *s)
 	if (x >= w || y >= h || !rw || !rh ||
 	    x + rw > w || y + rh > h)
 		return -EINVAL;
-	s->rect_x = (unsigned int)x;
-	s->rect_y = (unsigned int)y;
-	s->rect_w = (unsigned int)rw;
-	s->rect_h = (unsigned int)rh;
-	if (check_mul_overflow((size_t)rw, (size_t)rh, &s->frame_len) ||
-	    check_mul_overflow(s->frame_len, (size_t)3, &s->frame_len))
+	if (check_mul_overflow((size_t)rw, (size_t)rh, &frame_len) ||
+	    check_mul_overflow(frame_len, (size_t)3, &frame_len))
 		return -EINVAL;
 
 	info = htg_get_cwb_info(s);
@@ -467,14 +550,31 @@ static int htg_prepare(struct htg_screen *s)
 	     !info->buffer[0].addr_va || !info->buffer[0].addr_mva))
 		return -EINVAL;
 
-	if ((s->full_fb[0] || s->full_fb[1]) &&
-	    (s->width != w || s->height != h))
-		return -EIO;
 	if (!s->full_fb[0] || !s->full_fb[1]) {
-		ret = htg_alloc_full_buffers(s, w, h);
+		ret = htg_alloc_full_buffers(s);
 		if (ret)
 			return ret;
 	}
+
+	/* frame_len 只在容量确认后生效；READ 另有一道 ppm_len 上界。 */
+	if (frame_len > s->ppm_len)
+		return -EIO;
+
+	/*
+	 * 分配后再次确认模式未变；变了就 -EAGAIN 让调用方按新模式重试，
+	 * 避免按旧模式编程 WDMA / 校验矩形。
+	 */
+	ret = htg_crtc_mode(s, &w2, &h2);
+	if (ret)
+		return ret;
+	if (w2 != w || h2 != h)
+		return -EAGAIN;
+
+	s->rect_x = (unsigned int)x;
+	s->rect_y = (unsigned int)y;
+	s->rect_w = (unsigned int)rw;
+	s->rect_h = (unsigned int)rh;
+	s->frame_len = frame_len;
 	htg_point_buffers(s);
 	return 0;
 }
@@ -484,6 +584,8 @@ static int htg_capture(struct htg_screen *s)
 	struct mtk_cwb_info *info = s->cwb_info;
 	unsigned long waited;
 	unsigned long warmup_end;
+	int arm = -1;
+	int i;
 
 	if (!info)
 		return -ENODEV;
@@ -503,6 +605,22 @@ static int htg_capture(struct htg_screen *s)
 	info->copy_h = 0;
 	info->user_buffer = NULL;
 	info->type = IMAGE_ONLY;
+
+	/*
+	 * 选一个“没有在途 vendor 拷贝”的 PPM 槽。
+	 * 两槽都在途（上一次超时的回调还没来）时返回 -EAGAIN：
+	 * 宁可让调用方重试/超时，也不把新帧写进可能被迟到的
+	 * copy_done 误判的槽。
+	 */
+	for (i = 0; i < 2; i++) {
+		if (s->ppm[i].buf && !READ_ONCE(s->ppm[i].inflight)) {
+			arm = i;
+			break;
+		}
+	}
+	if (arm < 0)
+		return -EAGAIN;
+	s->ppm_arm = (unsigned int)arm;
 
 	/*
 	 * Warm-up: connect the CWB path while user_buffer is NULL.
@@ -543,9 +661,10 @@ static int htg_capture(struct htg_screen *s)
 
 	reinit_completion(&htg_copy_done);
 	WRITE_ONCE(s->waiting, true);
-	/* Make sure waiting/frame_len stores are visible before arming. */
+	WRITE_ONCE(s->ppm[arm].inflight, true);
+	/* Make sure waiting/inflight stores are visible before arming. */
 	smp_wmb();
-	info->user_buffer = s->ppm;
+	info->user_buffer = s->ppm[arm].buf;
 
 	waited = wait_for_completion_timeout(&htg_copy_done,
 					     msecs_to_jiffies(HTG_SCREEN_WAIT_MS));
@@ -557,6 +676,13 @@ static int htg_capture(struct htg_screen *s)
 		/* Let an in-flight vendor memcpy finish before the next capture. */
 		msleep(HTG_DISABLE_GRACE_MS);
 		info->user_buffer = NULL;
+		/*
+		 * 该槽保持 inflight（回调可能仍在路上）。分配第二槽，
+		 * 让下一次抓帧可以换槽继续；若回调已在 grace 内到达
+		 * （inflight 已清）则不必多占 7.8MB。
+		 */
+		if (READ_ONCE(s->ppm[arm].inflight))
+			htg_alloc_second_ppm(s);
 		return -ETIMEDOUT;
 	}
 
@@ -565,6 +691,7 @@ static int htg_capture(struct htg_screen *s)
 		return -EIO;
 	}
 
+	s->ppm_cur = (unsigned int)arm;
 	s->frame_valid = true;
 	return 0;
 }
@@ -599,7 +726,14 @@ noinline int htg_screen_capture(struct htfg_screen_info *info)
 	ret = htg_prepare(&htg);
 	if (!ret)
 		ret = htg_capture(&htg);
-	if (!ret) {
+	if (ret) {
+		/*
+		 * prepare/capture 任一失败都让旧帧失效：不能让 READ 用
+		 * 旧的 frame_len/内容继续读出“半新半旧”的帧。
+		 */
+		htg.frame_valid = false;
+		htg.frame_len = 0;
+	} else {
 		info->x = htg.rect_x;
 		info->y = htg.rect_y;
 		info->width = htg.rect_w;
@@ -616,7 +750,8 @@ noinline int htg_screen_capture(struct htfg_screen_info *info)
 int htg_screen_read(uint64_t offset, void __user *ubuf, uint32_t len,
 		    uint32_t *copied)
 {
-	size_t n;
+	size_t n, limit;
+	void *base;
 	int ret = 0;
 
 	if (!ubuf || !len || !copied)
@@ -624,16 +759,23 @@ int htg_screen_read(uint64_t offset, void __user *ubuf, uint32_t len,
 	*copied = 0;
 
 	mutex_lock(&htg.lock);
-	if (!htg.frame_valid || !htg.ppm) {
+	if (!htg.frame_valid || htg.ppm_cur >= 2) {
 		ret = -EAGAIN;
 		goto out;
 	}
-	if (offset >= htg.frame_len) {
+	base = htg.ppm[htg.ppm_cur].buf;
+	if (!base) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	/* ppm_len 是硬容量上界；frame_len 即使异常也不能越界。 */
+	limit = min_t(size_t, htg.frame_len, htg.ppm_len);
+	if (offset >= (uint64_t)limit) {
 		ret = -EINVAL;
 		goto out;
 	}
-	n = min((size_t)len, htg.frame_len - (size_t)offset);
-	if (copy_to_user(ubuf, htg.ppm + (size_t)offset, n)) {
+	n = min_t(size_t, len, limit - (size_t)offset);
+	if (copy_to_user(ubuf, (const u8 *)base + (size_t)offset, n)) {
 		ret = -EFAULT;
 		goto out;
 	}
@@ -648,5 +790,6 @@ void htg_screen_free(void)
 {
 	mutex_lock(&htg.lock);
 	htg.frame_valid = false;
+	htg.frame_len = 0;
 	mutex_unlock(&htg.lock);
 }
