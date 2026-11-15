@@ -50,7 +50,7 @@ if (!htfg_identity_allowed()) return -EINVAL;
 - `htfg.c`：驱动主体；`htfg_kernel_entry` noinline；present-only；触摸；SCREEN 分发；身份门；零 printk；
 - `htfg.h`：ABI 头（内核/用户态共用）；
 - `htg_screen.c` / `htg_screen.h`：区域抓帧核心（vendor CWB/WDMA；结构体副本与 CFI 约定）；新增；
-- `Kconfig`：`CONFIG_HTFG`（bool，depends `INPUT`，select `CRYPTO_SHA256`，default n）+ `CONFIG_HTFG_ALLOW_TOOL_UID`（debug，default n）；
+- `Kconfig`：`CONFIG_HTFG`（bool，depends `INPUT && DRM=y && KALLSYMS_ALL`，select `CRYPTO_SHA256`，default n）+ `CONFIG_HTFG_ALLOW_TOOL_UID`（debug，default n）；SCREEN 走 DRM 核心（`drm_modeset_lock` 等），因此要求 DRM 内建而非 `=m`；
 - `Makefile`：`obj-$(CONFIG_HTFG) += htfg.o htg_screen.o`；
 - `patch_sysc.py`：在 `kernel/sys.c` 的 `prctl()` 里、LSM 钩子之前插入 `htfg_kernel_entry` 调用；锚点失配即失败。
 

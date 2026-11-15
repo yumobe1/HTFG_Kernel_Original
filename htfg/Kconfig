@@ -4,7 +4,7 @@
 
 config HTFG
 	bool "HTFG kernel-side channel"
-	depends on INPUT && DRM && KALLSYMS_ALL
+	depends on INPUT && DRM=y && KALLSYMS_ALL
 	select CRYPTO_SHA256
 	default n
 	help
@@ -29,7 +29,8 @@ config HTFG
 
 	  Step 6 adds SCREEN_CAPTURE / SCREEN_READ / SCREEN_FREE (op 7/8/9):
 	  capture a screen rectangle through the vendor CWB/WDMA path on
-	  CRTC0 (requires DRM and KALLSYMS_ALL; no device node or file).
+	  CRTC0 (requires built-in DRM=y and KALLSYMS_ALL; no device node
+	  or file).
 
 	  If unsure, say N.
 
