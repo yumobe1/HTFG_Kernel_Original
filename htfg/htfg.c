@@ -322,7 +322,10 @@ static int htfg_pte_snapshot(struct mm_struct *mm, unsigned long va, pte_t *pte)
  * 不装 PTE、不改变目标 RSS/缺页计数；返回带引用的 page（调用方 put_page），
  * 失败返回 NULL。序列与内核 do_swap_page 的同步 swap 设备分支同构：
  *   alloc_page_vma → __SetPageLocked → __SetPageSwapBacked →
- *   set_page_private(entry) → lru_cache_add_anon → swap_readpage(page, true)
+ *   set_page_private(entry) → lru_cache_add → swap_readpage(page, true)
+ * 注意：本树（5.10 vendor）只有通用 lru_cache_add，没有 lru_cache_add_anon
+ * （2026-11-30 云构建实证）；PageSwapBacked 已手动置位，page_lru() 据此把页
+ * 归入匿名 LRU 道，语义等价。
  * 本机 swap 为 vendor zram（SWP_SYNCHRONOUS_IO），读在 submit_bio 内完成；
  * 非同步设备则等待 I/O 完成（wait_on_page_locked）。
  */
@@ -338,7 +341,7 @@ static struct page *htfg_swap_page_read(swp_entry_t entry,
 	__SetPageLocked(page);
 	__SetPageSwapBacked(page);
 	set_page_private(page, (unsigned long)entry.val);
-	lru_cache_add_anon(page);
+	lru_cache_add(page);
 	swap_readpage(page, true);
 	if (!PageUptodate(page)) {
 		wait_on_page_locked(page);
