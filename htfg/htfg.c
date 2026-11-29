@@ -50,6 +50,16 @@
  * （READ_MEM / GET_VMAS 匿名名 / FIND_PID argv[0]）全部改为 present-only，
  * 不触发缺页/换入；身份门未授权改为 -EINVAL 且冷验签移到 system_wq 异步。
  *
+ * 2026-11-30 增补（第7步，protocol 只增 op 11/12，ABI 不变）：
+ *   READ_MEM_PAGED（op 11）——present-only 的稳定性兜底：present 页读取与
+ *     READ_MEM 逐字节相同；swap 条目对应的匿名页经「同步私页读取」读回
+ *     （alloc_page_vma + swap_readpage(page, true)，与 do_swap_page 的同步
+ *     swap 设备分支同构）；该页不进入目标地址空间——不装 PTE、不入 swap
+ *     cache、不增加目标 RSS/缺页计数。匿名 pte_none 页填零；文件映射冷页/
+ *     迁移/hwpoison/大页等特殊条目仍按截断处理。
+ *   READ_MEM_FAULT（op 12）——fault-in 读取（handle_mm_fault），**仅测试
+ *     对照用**，会改变目标页表/RSS，生产客户端不得调用。
+ *
  * 纪律（与第 1 步相同的验收口径）：
  *   - 零 printk / 零 WARN / 零 BUG_ON（dmesg 零输出是硬性要求）；
  *   - 钩子位于 prctl() 系统调用上下文（LSM 钩子之前）——普通进程上下文，允许睡眠，
@@ -95,6 +105,10 @@
 #include <linux/workqueue.h>
 #include <linux/init.h>
 #include <linux/highmem.h>
+#include <linux/huge_mm.h>
+#include <linux/pagemap.h>
+#include <linux/swap.h>
+#include <linux/swapops.h>
 #include <crypto/hash.h>
 #include <crypto/sha.h>
 #include <linux/device.h>
@@ -259,19 +273,192 @@ static size_t htfg_read_present_locked(struct mm_struct *mm, unsigned long addr,
 
 /* ============================================================ READ_MEM */
 
+/* 读内存模式（第7步，2026-11-30；op 2 / op 11 / op 12 共用一条实现）： */
+#define HTFG_READ_MODE_PRESENT	0	/* op 2：present-only（绝不换入） */
+#define HTFG_READ_MODE_PAGED	1	/* op 11：非驻留 swap 页同步私页读回 */
+#define HTFG_READ_MODE_FAULT	2	/* op 12：fault-in（仅测试对照） */
+
 /*
- * 读目标进程 [addr, addr+len) 的一段内存（只读）。
+ * 取 va 处的 PTE 快照（调用时必须持 mm 的 mmap 读锁）。
+ * 返回 1 = 拿到条目（*pte 有效）；0 = 无可用条目（空页表/异常页表，按
+ * pte_none 语义处理）；-EOPNOTSUPP = 大页等特殊情形（调用方按不可读处理）。
+ * 页表遍历与 mm/memory.c 的 follow_pte 同构（同一组 pgd_bad/pmd_bad/
+ * pmd_trans_huge 守卫），只是把"非 present 即失败"放宽为返回条目值。
+ */
+static int htfg_pte_snapshot(struct mm_struct *mm, unsigned long va, pte_t *pte)
+{
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *ptep;
+	spinlock_t *ptl;
+
+	pgd = pgd_offset(mm, va);
+	if (pgd_none(*pgd) || unlikely(pgd_bad(*pgd)))
+		return 0;
+	p4d = p4d_offset(pgd, va);
+	if (p4d_none(*p4d) || unlikely(p4d_bad(*p4d)))
+		return 0;
+	pud = pud_offset(p4d, va);
+	if (pud_none(*pud) || unlikely(pud_bad(*pud)))
+		return 0;
+	pmd = pmd_offset(pud, va);
+	if (pmd_none(*pmd) || unlikely(pmd_bad(*pmd)))
+		return 0;
+	/* 非 present 的 pmd 是 pmd 级特殊条目（大页换出/迁移）：不处理 */
+	if (!pmd_present(*pmd) || pmd_trans_huge(*pmd))
+		return -EOPNOTSUPP;
+	ptep = pte_offset_map_lock(mm, pmd, va, &ptl);
+	if (!ptep)
+		return 0;
+	*pte = *ptep;
+	pte_unmap_unlock(ptep, ptl);
+	return 1;
+}
+
+/*
+ * B1：把 swap 条目对应的那一页**同步读入一个私有页**——不入 swap cache、
+ * 不装 PTE、不改变目标 RSS/缺页计数；返回带引用的 page（调用方 put_page），
+ * 失败返回 NULL。序列与内核 do_swap_page 的同步 swap 设备分支同构：
+ *   alloc_page_vma → __SetPageLocked → __SetPageSwapBacked →
+ *   set_page_private(entry) → lru_cache_add_anon → swap_readpage(page, true)
+ * 本机 swap 为 vendor zram（SWP_SYNCHRONOUS_IO），读在 submit_bio 内完成；
+ * 非同步设备则等待 I/O 完成（wait_on_page_locked）。
+ */
+static struct page *htfg_swap_page_read(swp_entry_t entry,
+					struct vm_area_struct *vma,
+					unsigned long va)
+{
+	struct page *page;
+
+	page = alloc_page_vma(GFP_HIGHUSER_MOVABLE, vma, va);
+	if (!page)
+		return NULL;
+	__SetPageLocked(page);
+	__SetPageSwapBacked(page);
+	set_page_private(page, (unsigned long)entry.val);
+	lru_cache_add_anon(page);
+	swap_readpage(page, true);
+	if (!PageUptodate(page)) {
+		wait_on_page_locked(page);
+		if (!PageUptodate(page)) {
+			if (PageLocked(page))
+				unlock_page(page);
+			put_page(page);
+			return NULL;
+		}
+	}
+	return page;
+}
+
+/*
+ * op 11：非驻留页读取（持 mmap 读锁调用；填 dst 成功返回字节数，0=不可读）。
+ *
+ *   - swap 条目：同步私页读取（见 htfg_swap_page_read）；读完复读 PTE，
+ *     条目已变化（并发换入/槽位复用）则丢弃，避免交付失效数据；
+ *   - 匿名私有 VMA 的空条目：填零（目标读该地址本就会得到零页）；
+ *   - 文件映射冷页 / 迁移 / hwpoison / 大页：不处理（截断，零页缓存副作用）。
+ */
+static size_t htfg_read_paged_locked(struct mm_struct *mm, unsigned long va,
+				     void *dst, size_t len)
+{
+	struct vm_area_struct *vma;
+	pte_t pte, now;
+	swp_entry_t entry, nowe;
+	struct page *page;
+	const char *kaddr;
+	int pr;
+
+	vma = find_vma(mm, va);
+	if (!vma || va < vma->vm_start || va >= vma->vm_end)
+		return 0;
+	pr = htfg_pte_snapshot(mm, va, &pte);
+	if (pr == 0) {
+		/* 无页表条目：纯匿名映射读出来就是零页（目标读也一样）；
+		 * 文件映射/带 vm_ops 的特殊映射不从页缓存取（保持零副作用），
+		 * 按截断处理。 */
+		if (vma->vm_file || vma->vm_ops)
+			return 0;
+		memset(dst, 0, len);
+		return len;
+	}
+	if (pr < 0)
+		return 0;
+	if (pte_present(pte))
+		return 0;		/* 竞态：已变 present；交给下一次拉取 */
+	if (!is_swap_pte(pte))
+		return 0;		/* 迁移/hwpoison 等特殊条目：不处理 */
+	entry = pte_to_swp_entry(pte);
+	if (non_swap_entry(entry))
+		return 0;
+	page = htfg_swap_page_read(entry, vma, va);
+	if (!page)
+		return 0;
+	/* 复读 PTE：并发换入/槽位复用 → 读到的内容可能已不属于该地址，丢弃 */
+	pr = htfg_pte_snapshot(mm, va, &now);
+	if (pr != 1 || !is_swap_pte(now)) {
+		put_page(page);
+		return 0;
+	}
+	nowe = pte_to_swp_entry(now);
+	if (nowe.val != entry.val) {
+		put_page(page);
+		return 0;
+	}
+	kaddr = kmap(page);
+	memcpy(dst, kaddr + (va & ~PAGE_MASK), len);
+	kunmap(page);
+	put_page(page);
+	return len;
+}
+
+/*
+ * op 12（测试对照）：fault-in 后读取。非驻留页先 handle_mm_fault 装 PTE
+ * （增目标 RSS / 后续访问变 minor fault——正是 B1 要避免的可观测面），
+ * 再按 present 页拷贝。生产客户端不得调用。
+ */
+static size_t htfg_read_fault_locked(struct mm_struct *mm, unsigned long va,
+				     void *dst, size_t len)
+{
+	struct vm_area_struct *vma;
+	struct page *page;
+	const char *kaddr;
+	vm_fault_t ret;
+
+	vma = find_vma(mm, va);
+	if (!vma || va < vma->vm_start || va >= vma->vm_end)
+		return 0;
+	ret = handle_mm_fault(vma, va, 0, NULL);
+	if (ret & (VM_FAULT_ERROR | VM_FAULT_RETRY))
+		return 0;
+	page = htfg_get_present_page(mm, va);
+	if (!page)
+		return 0;
+	kaddr = kmap(page);
+	memcpy(dst, kaddr + htfg_page_off(page, va), len);
+	kunmap(page);
+	put_page(page);
+	return len;
+}
+
+/*
+ * 读目标进程 [addr, addr+len) 的一段内存（只读；op 2/11/12 共用）。
  *
  * 语义（与协议文档一致）：
  *   - 截断到 addr 所在的那一个 VMA：超出 VMA 结尾的部分不读（count 如实）；
- *   - present-only：只读已驻留页，绝不触发缺页/换入；遇到非驻留页立即截断，
- *     不填零、不换入（目标可用 MADV_PAGEOUT + RSS/Swap 观测做 swap canary）；
+ *   - 模式 PRESENT（op 2）：present-only，只读已驻留页，绝不触发缺页/换入；
+ *     遇到非驻留页立即截断，不填零、不换入（目标可用 MADV_PAGEOUT + RSS/Swap
+ *     观测做 swap canary）；
+ *   - 模式 PAGED（op 11）：非驻留 swap 页同步私页读回（见上），匿名空条目
+ *     填零；仍然不 fault-in、不装 PTE、不入 swap cache；
+ *   - 模式 FAULT（op 12，仅测试）：非驻留页先 fault-in 再读；
  *   - 按页分块：内核临时缓冲只有一页（绝不 kmalloc(len)），读完一块拷一块；
  *     copy_to_user 一律在 mmap 锁外；
  *   - count = 实际交付字节数；len>0 而读到 0 字节 → out=-EFAULT；
  *   - FOLL_GET | FOLL_FORCE：只取引用、不写；FOLL_FORCE 对齐 /proc/pid/mem 的读语义。
  */
-static void htfg_op_read_mem(struct htfg_op *kop)
+static void htfg_op_read_mem_impl(struct htfg_op *kop, int mode)
 {
 	struct task_struct *task;
 	struct mm_struct *mm;
@@ -335,14 +522,15 @@ static void htfg_op_read_mem(struct htfg_op *kop)
 	}
 
 	/*
-	 * 分块读：锁内只取驻留页并拷到 1 页内核缓冲；copy_to_user 在锁外。
-	 * 非驻留页（被换出/未提交/DONTNEED/零页）→ 立即截断，绝不 fault-in。
+	 * 分块读：锁内只取页并拷到 1 页内核缓冲；copy_to_user 在锁外。
+	 * PRESENT 模式非驻留页立即截断；PAGED/FAULT 模式按各自语义解析。
 	 */
 	while (done < left) {
 		unsigned long va = addr + (unsigned long)done;
 		unsigned long long chunk = left - done;
 		struct page *page;
 		const char *kaddr;
+		size_t got = 0;
 
 		if (chunk > PAGE_SIZE - (va & ~PAGE_MASK))
 			chunk = PAGE_SIZE - (va & ~PAGE_MASK);
@@ -355,20 +543,27 @@ static void htfg_op_read_mem(struct htfg_op *kop)
 			       (size_t)chunk);
 			kunmap(page);
 			put_page(page);
+			got = (size_t)chunk;
+		} else if (mode == HTFG_READ_MODE_PAGED) {
+			got = htfg_read_paged_locked(mm, va, kbuf,
+						     (size_t)chunk);
+		} else if (mode == HTFG_READ_MODE_FAULT) {
+			got = htfg_read_fault_locked(mm, va, kbuf,
+						     (size_t)chunk);
 		}
 		mmap_read_unlock(mm);
 
-		if (!page)
-			break;		/* 非驻留页：如实截断，不换入 */
+		if (!got)
+			break;		/* 不可读页：如实截断 */
 
 		if (copy_to_user((void __user *)(uintptr_t)(kop->buf + done),
-				 kbuf, (unsigned long)chunk)) {
+				 kbuf, (unsigned long)got)) {
 			kop->count = (uint32_t)done;	/* 只计已交付的字节 */
 			kop->out = (uint32_t)-EFAULT;
 			kfree(kbuf);
 			goto out_mmput;
 		}
-		done += chunk;
+		done += got;
 	}
 	kfree(kbuf);
 
@@ -379,6 +574,11 @@ out_mmput:
 	mmput(mm);
 out_put_task:
 	put_task_struct(task);
+}
+
+static void htfg_op_read_mem(struct htfg_op *kop)
+{
+	htfg_op_read_mem_impl(kop, HTFG_READ_MODE_PRESENT);
 }
 
 /* ============================================================ FIND_PID */
@@ -2584,6 +2784,12 @@ noinline long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
 			break;
 		case HTFG_OP_READ_MEM:
 			htfg_op_read_mem(&kop);
+			break;
+		case HTFG_OP_READ_MEM_PAGED:
+			htfg_op_read_mem_impl(&kop, HTFG_READ_MODE_PAGED);
+			break;
+		case HTFG_OP_READ_MEM_FAULT:
+			htfg_op_read_mem_impl(&kop, HTFG_READ_MODE_FAULT);
 			break;
 		case HTFG_OP_FIND_PID:
 			htfg_op_find_pid(&kop);

@@ -55,6 +55,24 @@
 #define HTFG_OP_SCREEN_FREE	9	/* 使当前帧失效（不释放缓冲） */
 #define HTFG_OP_CHARGE_CTRL	10	/* 查询/停止/恢复充电（无状态执行器） */
 
+/*
+ * 第7步（2026-11-30）新增两条读内存 op（入/出参与 READ_MEM 完全一致）：
+ *
+ * READ_MEM_PAGED（op 11）——present 页行为与 READ_MEM 逐字节相同；非驻留页
+ *   不再一律截断：匿名 swap 页经「同步私页读取」从 swap（本机为 vendor zram）
+ *   读回——不 fault-in、不装 PTE、不入 swap cache、不改变目标 RSS/缺页计数；
+ *   匿名 pte_none 页填零（目标读该地址本就会得到零页）。文件映射冷页与
+ *   迁移/hwpoison/大页等特殊条目仍按截断处理。用途：present-only 语义下
+ *   目标页被换出时整帧 EFAULT 的稳定性兜底（老内核无本 op 时客户端自动回退
+ *   READ_MEM）。
+ *
+ * READ_MEM_FAULT（op 12）——非驻留页先 handle_mm_fault fault-in 再读。
+ *   **仅测试对照用**（会装 PTE、增目标 RSS/缺页计数——正是 op 11 要避免的
+ *   可观测面）；生产 reader 不得调用。
+ */
+#define HTFG_OP_READ_MEM_PAGED	11
+#define HTFG_OP_READ_MEM_FAULT	12
+
 /* ------------------------------------------------------------------ 上限 */
 #define HTFG_READ_MAX_LEN	(1024 * 1024)	/* READ_MEM 单次上限 1 MiB */
 #define HTFG_FIND_LEN_MAX	255		/* FIND_PID 包名长度上限（含结尾 NUL） */
