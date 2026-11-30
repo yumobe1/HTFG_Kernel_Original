@@ -63,8 +63,8 @@
  *   读回——不 fault-in、不装 PTE、不入 swap cache、不改变目标 RSS/缺页计数；
  *   匿名 pte_none 页填零（目标读该地址本就会得到零页）。文件映射冷页与
  *   迁移/hwpoison/大页等特殊条目仍按截断处理。用途：present-only 语义下
- *   目标页被换出时整帧 EFAULT 的稳定性兜底（老内核无本 op 时客户端自动回退
- *   READ_MEM）。
+ *   目标页被换出时整帧 EFAULT 的稳定性兜底（reader 固定走本 op，无老内核
+ *   回退；缺失时调用方显式收到 -EINVAL）。
  *
  * 注：op 12（READ_MEM_FAULT，fault-in 对照）只存在于测试期构建，真机验证
  *   完成后已移除；fault-in 会装 PTE、增目标 RSS/缺页计数，不随正式镜像发布。
