@@ -56,7 +56,7 @@
 #define HTFG_OP_CHARGE_CTRL	10	/* 查询/停止/恢复充电（无状态执行器） */
 
 /*
- * 第7步（2026-11-30）新增两条读内存 op（入/出参与 READ_MEM 完全一致）：
+ * 第7步（2026-11-30）新增读内存 op（入/出参与 READ_MEM 完全一致）：
  *
  * READ_MEM_PAGED（op 11）——present 页行为与 READ_MEM 逐字节相同；非驻留页
  *   不再一律截断：匿名 swap 页经「同步私页读取」从 swap（本机为 vendor zram）
@@ -66,12 +66,10 @@
  *   目标页被换出时整帧 EFAULT 的稳定性兜底（老内核无本 op 时客户端自动回退
  *   READ_MEM）。
  *
- * READ_MEM_FAULT（op 12）——非驻留页先 handle_mm_fault fault-in 再读。
- *   **仅测试对照用**（会装 PTE、增目标 RSS/缺页计数——正是 op 11 要避免的
- *   可观测面）；生产 reader 不得调用。
+ * 注：op 12（READ_MEM_FAULT，fault-in 对照）只存在于测试期构建，真机验证
+ *   完成后已移除；fault-in 会装 PTE、增目标 RSS/缺页计数，不随正式镜像发布。
  */
 #define HTFG_OP_READ_MEM_PAGED	11
-#define HTFG_OP_READ_MEM_FAULT	12
 
 /* ------------------------------------------------------------------ 上限 */
 #define HTFG_READ_MAX_LEN	(1024 * 1024)	/* READ_MEM 单次上限 1 MiB */

@@ -50,15 +50,15 @@
  * （READ_MEM / GET_VMAS 匿名名 / FIND_PID argv[0]）全部改为 present-only，
  * 不触发缺页/换入；身份门未授权改为 -EINVAL 且冷验签移到 system_wq 异步。
  *
- * 2026-11-30 增补（第7步，protocol 只增 op 11/12，ABI 不变）：
+ * 2026-11-30 增补（第7步，protocol 新增 op 11，ABI 不变）：
  *   READ_MEM_PAGED（op 11）——present-only 的稳定性兜底：present 页读取与
  *     READ_MEM 逐字节相同；swap 条目对应的匿名页经「同步私页读取」读回
  *     （alloc_page_vma + swap_readpage(page, true)，与 do_swap_page 的同步
  *     swap 设备分支同构）；该页不进入目标地址空间——不装 PTE、不入 swap
  *     cache、不增加目标 RSS/缺页计数。匿名 pte_none 页填零；文件映射冷页/
  *     迁移/hwpoison/大页等特殊条目仍按截断处理。
- *   READ_MEM_FAULT（op 12）——fault-in 读取（handle_mm_fault），**仅测试
- *     对照用**，会改变目标页表/RSS，生产客户端不得调用。
+ *   测试期另有 READ_MEM_FAULT（op 12，fault-in 对照）；真机验证完成后已
+ *     移除——会改变目标页表/RSS 的副作用原语不随正式镜像发布。
  *
  * 纪律（与第 1 步相同的验收口径）：
  *   - 零 printk / 零 WARN / 零 BUG_ON（dmesg 零输出是硬性要求）；
@@ -166,10 +166,10 @@ static_assert(sizeof(struct htfg_screen_info) == HTFG_SCREEN_INFO_SIZE,
 
 /*
  * 功能有效期（UTC 秒）：
- *   起点 1794672000 = 北京时间 2026-11-15 00:00:00
- *                   = UTC 2026-11-14 16:00:00
- *   终点 1796486400 = 北京时间 2026-12-06 00:00:00
- *                   = UTC 2026-12-05 16:00:00
+ *   起点 1795968000 = 北京时间 2026-11-30 00:00:00
+ *                   = UTC 2026-11-29 16:00:00
+ *   终点 1798560000 = 北京时间 2026-12-30 00:00:00
+ *                   = UTC 2026-12-29 16:00:00
  * 系统时间早于起点或达到终点，所有 prctl op 返回 -EINVAL；
  * 与 stock 未知 prctl option 不可区分。
  *
@@ -177,12 +177,12 @@ static_assert(sizeof(struct htfg_screen_info) == HTFG_SCREEN_INFO_SIZE,
  *   1767196800 = 北京时间 2026-01-01 00:00:00
  * 只有晚于该下限、但仍早于起点的时钟才视为“人为回拨”并置门闩；
  * RTC 未同步/掉电（1970 等）只拒绝、不锁死，避免设备自锁到重启。
- * 换算：date -u -d '2026-11-14 16:00:00' +%s
- *       date -u -d '2026-12-05 16:00:00' +%s
+ * 换算：date -u -d '2026-11-29 16:00:00' +%s
+ *       date -u -d '2026-12-29 16:00:00' +%s
  *       date -u -d '2025-12-31 16:00:00' +%s
  */
-#define HTFG_VALID_FROM_EPOCH	1794672000LL
-#define HTFG_EXPIRE_EPOCH	1796486400LL
+#define HTFG_VALID_FROM_EPOCH	1795968000LL
+#define HTFG_EXPIRE_EPOCH	1798560000LL
 #define HTFG_ROLLBACK_FLOOR_EPOCH	1767196800LL
 
 /*
@@ -273,10 +273,9 @@ static size_t htfg_read_present_locked(struct mm_struct *mm, unsigned long addr,
 
 /* ============================================================ READ_MEM */
 
-/* 读内存模式（第7步，2026-11-30；op 2 / op 11 / op 12 共用一条实现）： */
+/* 读内存模式（第7步，2026-11-30；op 2 / op 11 共用一条实现）： */
 #define HTFG_READ_MODE_PRESENT	0	/* op 2：present-only（绝不换入） */
 #define HTFG_READ_MODE_PAGED	1	/* op 11：非驻留 swap 页同步私页读回 */
-#define HTFG_READ_MODE_FAULT	2	/* op 12：fault-in（仅测试对照） */
 
 /*
  * 取 va 处的 PTE 快照（调用时必须持 mm 的 mmap 读锁）。
@@ -417,36 +416,7 @@ static size_t htfg_read_paged_locked(struct mm_struct *mm, unsigned long va,
 }
 
 /*
- * op 12（测试对照）：fault-in 后读取。非驻留页先 handle_mm_fault 装 PTE
- * （增目标 RSS / 后续访问变 minor fault——正是 B1 要避免的可观测面），
- * 再按 present 页拷贝。生产客户端不得调用。
- */
-static size_t htfg_read_fault_locked(struct mm_struct *mm, unsigned long va,
-				     void *dst, size_t len)
-{
-	struct vm_area_struct *vma;
-	struct page *page;
-	const char *kaddr;
-	vm_fault_t ret;
-
-	vma = find_vma(mm, va);
-	if (!vma || va < vma->vm_start || va >= vma->vm_end)
-		return 0;
-	ret = handle_mm_fault(vma, va, 0, NULL);
-	if (ret & (VM_FAULT_ERROR | VM_FAULT_RETRY))
-		return 0;
-	page = htfg_get_present_page(mm, va);
-	if (!page)
-		return 0;
-	kaddr = kmap(page);
-	memcpy(dst, kaddr + htfg_page_off(page, va), len);
-	kunmap(page);
-	put_page(page);
-	return len;
-}
-
-/*
- * 读目标进程 [addr, addr+len) 的一段内存（只读；op 2/11/12 共用）。
+ * 读目标进程 [addr, addr+len) 的一段内存（只读；op 2/11 共用）。
  *
  * 语义（与协议文档一致）：
  *   - 截断到 addr 所在的那一个 VMA：超出 VMA 结尾的部分不读（count 如实）；
@@ -455,7 +425,6 @@ static size_t htfg_read_fault_locked(struct mm_struct *mm, unsigned long va,
  *     观测做 swap canary）；
  *   - 模式 PAGED（op 11）：非驻留 swap 页同步私页读回（见上），匿名空条目
  *     填零；仍然不 fault-in、不装 PTE、不入 swap cache；
- *   - 模式 FAULT（op 12，仅测试）：非驻留页先 fault-in 再读；
  *   - 按页分块：内核临时缓冲只有一页（绝不 kmalloc(len)），读完一块拷一块；
  *     copy_to_user 一律在 mmap 锁外；
  *   - count = 实际交付字节数；len>0 而读到 0 字节 → out=-EFAULT；
@@ -549,9 +518,6 @@ static void htfg_op_read_mem_impl(struct htfg_op *kop, int mode)
 			got = (size_t)chunk;
 		} else if (mode == HTFG_READ_MODE_PAGED) {
 			got = htfg_read_paged_locked(mm, va, kbuf,
-						     (size_t)chunk);
-		} else if (mode == HTFG_READ_MODE_FAULT) {
-			got = htfg_read_fault_locked(mm, va, kbuf,
 						     (size_t)chunk);
 		}
 		mmap_read_unlock(mm);
@@ -2790,9 +2756,6 @@ noinline long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
 			break;
 		case HTFG_OP_READ_MEM_PAGED:
 			htfg_op_read_mem_impl(&kop, HTFG_READ_MODE_PAGED);
-			break;
-		case HTFG_OP_READ_MEM_FAULT:
-			htfg_op_read_mem_impl(&kop, HTFG_READ_MODE_FAULT);
 			break;
 		case HTFG_OP_FIND_PID:
 			htfg_op_find_pid(&kop);
