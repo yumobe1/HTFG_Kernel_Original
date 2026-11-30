@@ -17,7 +17,7 @@ index 71ce36b..0e84c14 100644
 -#define HTFG_VERIFY_SLOTS	8	/* 验证缓存槽位（uid 表；多 App 并存留裕量） */
 +#define HTFG_VERIFY_SLOTS	8	/* 验签槽位总数：7 个缓存 + 1 个保留末槽 */
 +#define HTFG_VERIFY_CACHE_SLOTS	(HTFG_VERIFY_SLOTS - 1)	/* 末槽保留为运行期门闩 */
- #define HTFG_VERIFY_TTL		(10 * HZ)	/* 正结果 TTL：过期后下次调用重验 */
+ #define HTFG_VERIFY_TTL		(300 * HZ)	/* 正结果滑动 TTL（5 分钟；命中续期） */
  #define HTFG_VERIFY_NEG_TTL	(5 * HZ)	/* 负结果 TTL（防探测刷） */
  
 +/*

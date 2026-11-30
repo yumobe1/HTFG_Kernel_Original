@@ -60,6 +60,11 @@
  *   测试期另有 READ_MEM_FAULT（op 12，fault-in 对照）；真机验证完成后已
  *     移除——会改变目标页表/RSS 的副作用原语不随正式镜像发布。
  *
+ * 2026-11-30 增补（验签缓存 TTL）：正结果改为 5 分钟滑动 TTL——命中即
+ *   续期，持续调用不再周期性掉进冷验签窗口；负结果保持 5 秒固定 TTL，
+ *   避免瞬时 I/O 失败把 App 长期拒掉。客户端通道级 EINVAL 重试预算同步
+ *   放宽到 10 × 5 ms（约 50 ms）。
+ *
  * 纪律（与第 1 步相同的验收口径）：
  *   - 零 printk / 零 WARN / 零 BUG_ON（dmesg 零输出是硬性要求）；
  *   - 钩子位于 prctl() 系统调用上下文（LSM 钩子之前）——普通进程上下文，允许睡眠，
@@ -161,7 +166,7 @@ static_assert(sizeof(struct htfg_screen_info) == HTFG_SCREEN_INFO_SIZE,
 #define HTFG_APK_SUB_NAME	32	/* 子目录名缓冲（实际形如 ~~<16B base64>==，26 字符） */
 #define HTFG_VERIFY_SLOTS	8	/* 验签槽位总数：7 个缓存 + 1 个保留末槽 */
 #define HTFG_VERIFY_CACHE_SLOTS	(HTFG_VERIFY_SLOTS - 1)	/* 末槽保留为运行期门闩 */
-#define HTFG_VERIFY_TTL		(10 * HZ)	/* 正结果 TTL：过期后下次调用重验 */
+#define HTFG_VERIFY_TTL		(300 * HZ)	/* 正结果滑动 TTL（5 分钟；命中续期） */
 #define HTFG_VERIFY_NEG_TTL	(5 * HZ)	/* 负结果 TTL（防探测刷） */
 
 /*
@@ -2544,6 +2549,11 @@ static int htfg_vslot_check(u32 uid)
 		    htfg_vslots[i].uid == uid &&
 		    time_before(jiffies, htfg_vslots[i].expires)) {
 			ret = htfg_vslots[i].ok ? 1 : 0;
+			/* 滑动 TTL（2026-11-30）：只续期正结果——持续调用不再
+			 * 周期性掉进冷验签窗口；负结果不续期（固定 5s）。 */
+			if (htfg_vslots[i].ok)
+				htfg_vslots[i].expires =
+					jiffies + HTFG_VERIFY_TTL;
 			break;
 		}
 	}
@@ -2657,9 +2667,10 @@ device_initcall(htfg_init);
 
 /*
  * 身份判据（prctl 入口第一道门）：
- *   a) 验证缓存命中（TTL 内；含"已验证失败"的负缓存）；
+ *   a) 验证缓存命中（正结果 5 分钟滑动 TTL、命中续期；负结果 5s 固定，
+ *      含"已验证失败"的负缓存）；
  *   b) 缓存未命中 → 把冷验签投进 system_wq 后立即拒绝（本次 -EINVAL）；
- *      客户端对通道级 EINVAL 做短重试，worker 完成后同一 TTL 内全部命中。
+ *      客户端对通道级 EINVAL 做短重试（10 × 5 ms），worker 完成后命中缓存。
  * 生产版只有 htai 证书路径；可选调试白名单见 CONFIG_HTFG_ALLOW_TOOL_UID。
  */
 static bool htfg_identity_allowed(void)

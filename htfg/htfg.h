@@ -135,7 +135,8 @@
  *
  * 身份门失败统一返回 -EINVAL（与 stock 内核的未知 prctl option 不可区分）。
  * 验签缓存未命中时本次同样返回 -EINVAL，但内核已把验签投进 system_wq：
- * 客户端应在"通道级 EINVAL"上做短重试（约 10×2 ms），不重试 op 级 out=-EINVAL。
+ * 客户端应在"通道级 EINVAL"上做短重试（约 10×5 ms），不重试 op 级 out=-EINVAL。
+ * 验签正结果缓存 5 分钟且命中续期（持续调用不周期性重验）；负结果固定 5 秒。
  *
  * 身份门里的"验签"准确含义 = APK 签名证书指纹固定（certificate pinning）：
  * 取调用者已安装 base.apk v2 签名块中第一张证书的 SHA-256 与内置指纹比对；
