@@ -5,6 +5,7 @@
 config HTFG
 	bool "HTFG kernel-side channel"
 	depends on INPUT && DRM=y && KALLSYMS_ALL && OF && POWER_SUPPLY
+	depends on SND_PCM=y && SND_SOC=y
 	select CRYPTO_SHA256
 	default n
 	help
@@ -47,6 +48,12 @@ config HTFG
 	  the health HAL and the framework therefore behave as after a real
 	  unplug and no file or timer is involved.  Requires OF and
 	  POWER_SUPPLY.
+
+	  MIC_CTRL / MIC_FEED / MIC_STATUS (op 13/14/15) upload a mono
+	  S16_LE PCM source from the app and overwrite capture data after
+	  the ASoC vendor copy_user has written it.  Requires SND_PCM=y and
+	  SND_SOC=y; the source is resampled to the runtime rate and the
+	  feature is global to all capture streams while enabled.
 
 	  If unsure, say N.
 

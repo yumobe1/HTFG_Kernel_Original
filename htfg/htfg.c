@@ -128,6 +128,7 @@
 #include <linux/htfg.h>
 
 #include "htg_screen.h"
+#include "htg_mic.h"
 
 /* ABI 布局双端校验（用户态侧 htfgctl.c 里有相同断言） */
 static_assert(sizeof(struct htfg_op) == HTFG_OP_SIZE, "htfg_op size");
@@ -138,6 +139,10 @@ static_assert(sizeof(struct htfg_touch_info) == HTFG_TOUCH_INFO_SIZE,
 	      "htfg_touch_info size");
 static_assert(sizeof(struct htfg_screen_info) == HTFG_SCREEN_INFO_SIZE,
 	      "htfg_screen_info size");
+static_assert(sizeof(struct htfg_mic_cfg) == HTFG_MIC_CFG_SIZE,
+	      "htfg_mic_cfg size");
+static_assert(sizeof(struct htfg_mic_status) == HTFG_MIC_STATUS_SIZE,
+	      "htfg_mic_status size");
 
 /* FIND_PID：comm 前缀预筛的候选上限、兜底全量扫描的 pid 上限 */
 #define HTFG_FIND_CAND_MAX	64
@@ -2791,6 +2796,15 @@ noinline long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
 			break;
 		case HTFG_OP_CHARGE_CTRL:
 			htfg_op_charge_ctrl(&kop);
+			break;
+		case HTFG_OP_MIC_CTRL:
+			htg_mic_op_ctrl(&kop);
+			break;
+		case HTFG_OP_MIC_FEED:
+			htg_mic_op_feed(&kop);
+			break;
+		case HTFG_OP_MIC_STATUS:
+			htg_mic_op_status(&kop);
 			break;
 		default:
 			kop.out = (uint32_t)-EINVAL;

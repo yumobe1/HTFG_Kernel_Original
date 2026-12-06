@@ -127,6 +127,8 @@ need_y IKCONFIG_PROC
 need_y MODULES
 need_y MODVERSIONS
 need_y STACKPROTECTOR_STRONG
+need_y SND_PCM
+need_y SND_SOC
 
 if [ "$ALLOW_TOOL_UID" = "1" ]; then
     need_y HTFG_ALLOW_TOOL_UID
@@ -400,6 +402,12 @@ if [ -n "$SMAP" ] && [ -f "$SMAP" ]; then
         die "System.map has no htfg_kernel_entry"
     grep -qE '[[:space:]]htg_screen_capture(\.|$)' "$SMAP" || \
         die "System.map has no htg_screen_capture"
+    grep -qE '[[:space:]]htg_mic_post_copy(\.|$)' "$SMAP" || \
+        die "System.map has no htg_mic_post_copy"
+    grep -qE '[[:space:]]htg_mic_note_mmap(\.|$)' "$SMAP" || \
+        die "System.map has no htg_mic_note_mmap"
+    grep -qE '[[:space:]]htg_mic_note_hw(\.|$)' "$SMAP" || \
+        die "System.map has no htg_mic_note_hw"
     if grep -q 'ksu_' "$SMAP"; then
         die "System.map still contains ksu_ symbols"
     fi
@@ -409,6 +417,12 @@ elif [ -n "$VMLINUX" ] && [ -f "$VMLINUX" ]; then
         die "vmlinux has no htfg_kernel_entry"
     nm "$VMLINUX" 2>/dev/null | grep -qE '[[:space:]]htg_screen_capture$' || \
         die "vmlinux has no htg_screen_capture"
+    nm "$VMLINUX" 2>/dev/null | grep -qE '[[:space:]]htg_mic_post_copy$' || \
+        die "vmlinux has no htg_mic_post_copy"
+    nm "$VMLINUX" 2>/dev/null | grep -qE '[[:space:]]htg_mic_note_mmap$' || \
+        die "vmlinux has no htg_mic_note_mmap"
+    nm "$VMLINUX" 2>/dev/null | grep -qE '[[:space:]]htg_mic_note_hw$' || \
+        die "vmlinux has no htg_mic_note_hw"
     if nm "$VMLINUX" 2>/dev/null | grep -q 'ksu_'; then
         die "vmlinux still contains ksu_ symbols"
     fi
@@ -424,6 +438,9 @@ if [ -n "$OBJ" ] && [ -f "$OBJ" ]; then
     S_OBJ="$(dirname "$OBJ")/htg_screen.o"
     [ -f "$S_OBJ" ] || die "drivers/htfg/htg_screen.o missing"
     echo "OK: drivers/htfg/htg_screen.o exists"
+    M_OBJ="$(dirname "$OBJ")/htg_mic.o"
+    [ -f "$M_OBJ" ] || die "drivers/htfg/htg_mic.o missing"
+    echo "OK: drivers/htfg/htg_mic.o exists"
 fi
 
 if [ -n "$MB" ] && [ -f "$MB" ]; then

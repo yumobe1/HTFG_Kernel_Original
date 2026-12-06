@@ -51,7 +51,8 @@ fi
 HTFG_SRC_DIR="$(cd "$HTFG_SRC_DIR" && pwd)"
 echo "HTFG inject: tree=$(pwd) src=$HTFG_SRC_DIR rev=${HTFG_REV:-unknown}"
 
-for f in htfg.c htfg.h htg_screen.c htg_screen.h Kconfig Makefile patch_sysc.py; do
+for f in htfg.c htfg.h htg_screen.c htg_screen.h htg_mic.c htg_mic.h \
+         Kconfig Makefile patch_sysc.py patch_snd.py; do
     [ -s "$HTFG_SRC_DIR/$f" ] || die "missing or empty source file: $HTFG_SRC_DIR/$f"
 done
 
@@ -60,6 +61,8 @@ mkdir -p drivers/htfg
 cp -f "$HTFG_SRC_DIR/htfg.c"       drivers/htfg/htfg.c
 cp -f "$HTFG_SRC_DIR/htg_screen.c" drivers/htfg/htg_screen.c
 cp -f "$HTFG_SRC_DIR/htg_screen.h" drivers/htfg/htg_screen.h
+cp -f "$HTFG_SRC_DIR/htg_mic.c"    drivers/htfg/htg_mic.c
+cp -f "$HTFG_SRC_DIR/htg_mic.h"    drivers/htfg/htg_mic.h
 cp -f "$HTFG_SRC_DIR/Kconfig"      drivers/htfg/Kconfig
 cp -f "$HTFG_SRC_DIR/Makefile"     drivers/htfg/Makefile
 cp -f "$HTFG_SRC_DIR/htfg.h"       include/linux/htfg.h
@@ -99,6 +102,7 @@ if [ -z "${PYTHON:-}" ]; then
     fi
 fi
 "$PYTHON" "$HTFG_SRC_DIR/patch_sysc.py" kernel/sys.c
+"$PYTHON" "$HTFG_SRC_DIR/patch_snd.py" .
 
 # ---- 5) filter /proc/config.gz (fake config_data) ------------------------
 install_fake_config_filter() {
@@ -275,6 +279,18 @@ chk "drivers/Kconfig HTFG mount" 1 "$(grep -c 'drivers/htfg/Kconfig' drivers/Kco
 chk "drivers/Makefile HTFG mount" 1 "$(grep -cF 'obj-$(CONFIG_HTFG) += htfg/' drivers/Makefile || true)"
 chk "drivers/htfg htg_screen.c" 1 "$([ -f drivers/htfg/htg_screen.c ] && echo 1 || echo 0)"
 chk "drivers/htfg htg_screen.h" 1 "$([ -f drivers/htfg/htg_screen.h ] && echo 1 || echo 0)"
+chk "drivers/htfg htg_mic.c" 1 "$([ -f drivers/htfg/htg_mic.c ] && echo 1 || echo 0)"
+chk "drivers/htfg htg_mic.h" 1 "$([ -f drivers/htfg/htg_mic.h ] && echo 1 || echo 0)"
+chk "soc-component.c htg_mic_post_copy" 1 \
+    "$(grep -c 'htg_mic_post_copy' sound/soc/soc-component.c || true)"
+chk "pcm_native.c htg_mic_note_mmap" 1 \
+    "$(grep -c 'htg_mic_note_mmap' sound/core/pcm_native.c || true)"
+chk "pcm_lib.c htg_mic_note_hw" 1 \
+    "$(grep -c 'htg_mic_note_hw' sound/core/pcm_lib.c || true)"
+for f in sound/soc/soc-component.c sound/core/pcm_native.c sound/core/pcm_lib.c; do
+    chk "$f linux/htfg.h include" 1 \
+        "$(grep -c '#include <linux/htfg.h>' "$f" || true)"
+done
 chk "defconfig CONFIG_HTFG=y" 1 "$(grep -c '^CONFIG_HTFG=y' "$HTFG_DEFCONFIG" || true)"
 
 if [ "${HTFG_ALLOW_TOOL_UID:-0}" = "1" ]; then

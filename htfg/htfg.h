@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * HTFG —— 内核侧通道 ABI 定义（协议 v2：ping + 读内存三原语 + 触摸 +
- *           区域截屏 + 充电控制）
+ *           区域截屏 + 充电控制 + 麦克风替换）
  *
  * 放置位置：内核树的 include/linux/htfg.h
  *
@@ -25,6 +25,8 @@
 
 #ifdef __KERNEL__
 #include <linux/types.h>
+#include <linux/compiler_types.h>
+#include <linux/kconfig.h>	/* IS_ENABLED / IS_BUILTIN for patched ALSA files */
 #else
 #include <stdint.h>
 #endif
@@ -321,7 +323,95 @@ struct htfg_screen_info {
 #define HTFG_CHARGE_ST_MASKED		0x2	/* count bit1：内核已把 ONLINE 上报为 0 */
 #define HTFG_CHARGE_ST_INPUT_CUT	0x4	/* count bit2：已切断充电器输入（手机由电池供电） */
 
+/*
+ * ------------------------------------------------------------------ MIC
+ * 麦克风采集替换（op 13/14/15）。
+ *
+ * 数据面钩子：sound/soc/soc-component.c 的
+ * snd_soc_pcm_component_copy_user() 末尾（vendor copy 返回后、数据已写入
+ * 用户缓冲）调用 htg_mic_post_copy()，在进程上下文覆盖采集数据。
+ * 只影响 capture；playback/未启用时零行为变化。
+ *
+ * 源 PCM：App 解码后按单声道 S16_LE 上传；内核负责声道复制与重采样到
+ * runtime 采样率。容量 16 MiB（48k mono 约 175 秒）。
+ *
+ * 全局生效：启用期间所有经该 ASoC PCM 的 capture 都会拿到该音频；App 负责
+ * 在目标录音前后 enable/disable，并可用 timeout_ms 自动关闭。
+ *
+ * 环境声：AMBIENT=1 且 ambient_gain>0 时，先读回 vendor 刚写入的真实帧，
+ * 按 file_gain/ambient_gain 相加并饱和限幅；默认关闭（0）。
+ */
+#define HTFG_OP_MIC_CTRL	13	/* 查询/启用/热更新/关闭 */
+#define HTFG_OP_MIC_FEED	14	/* 顺序追加源 PCM 块 */
+#define HTFG_OP_MIC_STATUS	15	/* 读状态/诊断计数 */
+
+#define HTFG_MIC_F_ENABLE	(1u << 0)	/* 启用；启用时位置归零 */
+#define HTFG_MIC_F_LOOP		(1u << 1)	/* 源耗尽后循环 */
+#define HTFG_MIC_F_FLUSH	(1u << 2)	/* 清空已上传 PCM/位置/计数 */
+#define HTFG_MIC_F_AMBIENT	(1u << 3)	/* 1=混入真实环境声；0=纯替换 */
+#define HTFG_MIC_F_UPDATE	(1u << 4)	/* 热更新 flags/gain，不改启用状态/位置 */
+#define HTFG_MIC_F_ALL		(HTFG_MIC_F_ENABLE | HTFG_MIC_F_LOOP | \
+				 HTFG_MIC_F_FLUSH | HTFG_MIC_F_AMBIENT | \
+				 HTFG_MIC_F_UPDATE)
+
+#define HTFG_MIC_CFG_SIZE	32	/* sizeof(struct htfg_mic_cfg) */
+#define HTFG_MIC_STATUS_SIZE	160	/* sizeof(struct htfg_mic_status) */
+#define HTFG_MIC_CAPACITY	(16u * 1024u * 1024u)	/* 源 PCM 容量上限 */
+#define HTFG_MIC_CHUNK_MAX	(1024u * 1024u)	/* FEED 单块上限 */
+#define HTFG_MIC_RATE_MIN	4000u
+#define HTFG_MIC_RATE_MAX	192000u
+#define HTFG_MIC_TIMEOUT_MAX_MS	(24u * 60u * 60u * 1000u)	/* 24 h */
+#define HTFG_MIC_SRC_FORMAT_S16_LE 2u	/* SNDRV_PCM_FORMAT_S16_LE */
+
+struct htfg_mic_cfg {
+	uint32_t size;		/* 入：HTFG_MIC_CFG_SIZE（ABI 自检） */
+	uint32_t flags;		/* 入：HTFG_MIC_F_* */
+	uint32_t rate;		/* 入：源 PCM 采样率 4000..192000 */
+	uint32_t channels;	/* 入：v1 只支持 1（单声道） */
+	uint32_t format;	/* 入：v1 只支持 2 = SNDRV_PCM_FORMAT_S16_LE */
+	uint32_t timeout_ms;	/* 入：0=不自动关闭；>0 到时自动关闭 */
+	uint32_t ambient_gain;	/* 入：毫单位 0..1000；0=纯替换 */
+	uint32_t file_gain;	/* 入：毫单位 0..1000；默认 1000 */
+};
+
+struct htfg_mic_status {
+	uint64_t src_pos_frames;	/* 0  源已消费帧（索引） */
+	uint64_t copy_calls;		/* 8  桥后处理 capture copy 次数 */
+	uint64_t substituted_calls;	/* 16 实际替换次数 */
+	uint64_t substituted_bytes;	/* 24 */
+	uint64_t mismatch_calls;	/* 32 格式不支持（strict 静音） */
+	uint64_t fault_calls;		/* 40 copy_to/from_user 失败 */
+	uint64_t silence_frames;	/* 48 源耗尽补零 */
+	uint64_t mmap_seen;		/* 56 capture 数据区 mmap 次数（诊断） */
+	uint64_t hw_calls;		/* 64 capture hw_ptr 更新次数（诊断） */
+	uint32_t size;			/* 72 = HTFG_MIC_STATUS_SIZE */
+	uint32_t state;			/* 76 0=关闭 / 1=启用 */
+	uint32_t flags;			/* 80 当前 HTFG_MIC_F_* */
+	uint32_t src_rate;		/* 84 */
+	uint32_t src_channels;		/* 88 */
+	uint32_t src_format;		/* 92 */
+	uint32_t staged_bytes;		/* 96 已上传源 PCM 字节数 */
+	uint32_t capacity;		/* 100 HTFG_MIC_CAPACITY */
+	uint32_t timeout_ms;		/* 104 */
+	uint32_t timeout_left_ms;	/* 108 */
+	uint32_t last_rate;		/* 112 最近一次 capture runtime 参数 */
+	uint32_t last_channels;		/* 116 */
+	uint32_t last_format;		/* 120 */
+	uint32_t last_access;		/* 124 */
+	uint32_t last_bytes;		/* 128 */
+	uint32_t gen;			/* 132 配置代次 */
+	uint32_t reserved0;		/* 136 */
+	uint32_t reserved[5];		/* 140..159；总 160，无隐式 padding */
+};
+
 #ifdef __KERNEL__
+struct snd_pcm_substream;
+
+void htg_mic_post_copy(struct snd_pcm_substream *substream, void __user *buf,
+		       unsigned long bytes);
+void htg_mic_note_mmap(struct snd_pcm_substream *substream);
+void htg_mic_note_hw(struct snd_pcm_substream *substream);
+
 long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
 		unsigned long arg4, unsigned long arg5);
 #endif
