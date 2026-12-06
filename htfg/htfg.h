@@ -333,7 +333,8 @@ struct htfg_screen_info {
  * 只影响 capture；playback/未启用时零行为变化。
  *
  * 源 PCM：App 解码后按单声道 S16_LE 上传；内核负责声道复制与重采样到
- * runtime 采样率。容量 16 MiB（48k mono 约 175 秒）。
+ * runtime 采样率，并输出 runtime 样本格式（S16_LE/S24_LE/S32_LE
+ * interleaved）。容量 16 MiB（48k mono 约 175 秒）。
  *
  * 全局生效：启用期间所有经该 ASoC PCM 的 capture 都会拿到该音频；App 负责
  * 在目标录音前后 enable/disable，并可用 timeout_ms 自动关闭。

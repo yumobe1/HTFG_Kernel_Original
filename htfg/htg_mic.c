@@ -16,8 +16,9 @@
  * counter and returns.
  *
  * The source PCM is uploaded by the app as mono S16_LE.  The kernel duplicates
- * it to the runtime channel count and performs a Q32.32 linear resample to the
- * runtime rate.  Capacity is 16 MiB (about 175 s at 48 kHz mono).
+ * it to the runtime channel count, performs a Q32.32 linear resample to the
+ * runtime rate and writes the runtime sample format (S16_LE / S24_LE /
+ * S32_LE).  Capacity is 16 MiB (about 175 s at 48 kHz mono).
  *
  * Zero printk / zero new files, devices, proc or sysfs entries.  The only
  * allocations are two lazily-created vmalloc buffers (16 MiB source, 1 MiB
@@ -100,26 +101,103 @@ static void htg_mic_reset_session_locked(void)
 	atomic64_set(&htg_mic_hw_calls, 0);
 }
 
-static s16 htg_mic_clamp_s16(s32 v)
+static u32 htg_mic_bytes_per_sample(u32 format)
 {
-	if (v > 32767)
-		return 32767;
-	if (v < -32768)
-		return -32768;
-	return (s16)v;
+	switch (format) {
+	case SNDRV_PCM_FORMAT_S16_LE:
+		return 2;
+	case SNDRV_PCM_FORMAT_S24_LE:
+	case SNDRV_PCM_FORMAT_S32_LE:
+		return 4;
+	default:
+		return 0;
+	}
+}
+
+static s32 htg_mic_clamp_raw(s64 v, u32 format)
+{
+	switch (format) {
+	case SNDRV_PCM_FORMAT_S16_LE:
+		if (v > 32767)
+			return 32767;
+		if (v < -32768)
+			return -32768;
+		return (s32)v;
+	case SNDRV_PCM_FORMAT_S24_LE:
+		if (v > 8388607)
+			return 8388607;
+		if (v < -8388608)
+			return -8388608;
+		return (s32)v;
+	default:	/* SNDRV_PCM_FORMAT_S32_LE */
+		if (v > 2147483647LL)
+			return 2147483647;
+		if (v < (-2147483647LL - 1))
+			return (s32)(-2147483647LL - 1);
+		return (s32)v;
+	}
+}
+
+static s32 htg_mic_scale_raw(s32 raw, u32 gain)
+{
+	return (s32)(((s64)raw * (s32)gain) / 1000);
+}
+
+static s32 htg_mic_file_raw(s16 sample, u32 format)
+{
+	switch (format) {
+	case SNDRV_PCM_FORMAT_S16_LE:
+		return sample;
+	case SNDRV_PCM_FORMAT_S24_LE:
+		return (s32)sample * 256;
+	default:	/* SNDRV_PCM_FORMAT_S32_LE */
+		return (s32)sample * 65536;
+	}
+}
+
+/* Read one interleaved sample in the runtime format; S24_LE is low 24 bits. */
+static s32 htg_mic_load_raw(const u8 *in, size_t index, u32 format)
+{
+	switch (format) {
+	case SNDRV_PCM_FORMAT_S16_LE:
+		return ((const s16 *)in)[index];
+	case SNDRV_PCM_FORMAT_S24_LE: {
+		s32 v = ((const s32 *)in)[index];
+
+		v &= 0x00ffffff;
+		if (v & 0x00800000)
+			v |= ~0x00ffffff;
+		return v;
+	}
+	default:	/* SNDRV_PCM_FORMAT_S32_LE */
+		return ((const s32 *)in)[index];
+	}
+}
+
+static void htg_mic_store_raw(u8 *out, size_t index, s32 value, u32 format)
+{
+	switch (format) {
+	case SNDRV_PCM_FORMAT_S16_LE:
+		((s16 *)out)[index] = (s16)value;
+		break;
+	default:	/* S24_LE / S32_LE: one 32-bit word */
+		((s32 *)out)[index] = value;
+		break;
+	}
 }
 
 /*
- * Generate @frames output frames into @out.  @out is interleaved S16_LE with
- * @runtime->channels channels and may already contain the real capture data
- * (ambient mode).  The source position is global and advances across calls so
- * consecutive ALSA periods continue seamlessly.
+ * Generate @frames output frames into @out.  @out is interleaved in the
+ * runtime format (S16_LE / S24_LE / S32_LE) with @runtime->channels channels
+ * and may already contain the real capture data (ambient mode).  The source
+ * position is global and advances across calls so consecutive ALSA periods
+ * continue seamlessly.
  */
 static void htg_mic_generate(u8 *out, u32 frames,
-			     struct snd_pcm_runtime *runtime, bool ambient,
+			     struct snd_pcm_runtime *runtime, u32 format,
+			     u32 bytes_per_sample, bool ambient,
 			     u32 file_gain, u32 ambient_gain, bool loop)
 {
-	s16 *dst = (s16 *)out;
 	const s16 *src = htg_mic_src;
 	u32 src_frames = htg_mic_src_frames;
 	u32 src_rate = htg_mic_src_rate;
@@ -131,8 +209,8 @@ static void htg_mic_generate(u8 *out, u32 frames,
 	u32 i, ch;
 	bool exhausted = false;
 
-	if (!src || !src_frames || !dst_rate || !channels) {
-		memset(out, 0, (size_t)frames * channels * sizeof(s16));
+	if (!src || !src_frames || !dst_rate || !channels || !bytes_per_sample) {
+		memset(out, 0, (size_t)frames * channels * bytes_per_sample);
 		return;
 	}
 
@@ -142,11 +220,13 @@ static void htg_mic_generate(u8 *out, u32 frames,
 		u32 idx, frac;
 		u64 advance;
 		s16 s0, s1;
-		s32 sample, file_val;
+		s32 sample, file_out;
 
 		if (exhausted) {
 			for (ch = 0; ch < channels; ch++)
-				dst[(size_t)i * channels + ch] = 0;
+				htg_mic_store_raw(out,
+						  (size_t)i * channels + ch,
+						  0, format);
 			silence++;
 			continue;
 		}
@@ -158,7 +238,9 @@ static void htg_mic_generate(u8 *out, u32 frames,
 			if (!loop) {
 				exhausted = true;
 				for (ch = 0; ch < channels; ch++)
-					dst[(size_t)i * channels + ch] = 0;
+					htg_mic_store_raw(out,
+							  (size_t)i * channels + ch,
+							  0, format);
 				silence++;
 				continue;
 			}
@@ -174,21 +256,24 @@ static void htg_mic_generate(u8 *out, u32 frames,
 
 		sample = (s32)s0 +
 			 (s32)(((s64)(s32)(s1 - s0) * (s64)frac) >> 32);
-		file_val = (s32)(((s64)sample * (s32)file_gain) / 1000);
+		file_out = htg_mic_scale_raw(htg_mic_file_raw(sample, format),
+					     file_gain);
 
 		for (ch = 0; ch < channels; ch++) {
 			size_t pos = (size_t)i * channels + ch;
+			s32 out_raw;
 
 			if (ambient && ambient_gain) {
-				s32 real = dst[pos];
-				s32 mix = file_val +
-					  (s32)(((s64)real *
-						 (s32)ambient_gain) / 1000);
+				s32 real = htg_mic_load_raw(out, pos, format);
 
-				dst[pos] = htg_mic_clamp_s16(mix);
+				out_raw = htg_mic_clamp_raw(
+					(s64)file_out +
+					htg_mic_scale_raw(real, ambient_gain),
+					format);
 			} else {
-				dst[pos] = htg_mic_clamp_s16(file_val);
+				out_raw = htg_mic_clamp_raw(file_out, format);
 			}
+			htg_mic_store_raw(out, pos, out_raw, format);
 		}
 
 		advance = acc + step;
@@ -202,9 +287,9 @@ static void htg_mic_generate(u8 *out, u32 frames,
 
 /*
  * Called from snd_soc_pcm_component_copy_user() after the vendor copy.
- * Non-capture, disabled, timed-out and non-S16/interleaved streams are left
- * alone (format mismatch in strict mode clears the buffer to silence, so a
- * failed match never leaks the real microphone).
+ * Non-capture, disabled, timed-out and unsupported/interleaved streams are
+ * left alone (format mismatch in strict mode clears the buffer to silence, so
+ * a failed match never leaks the real microphone).
  */
 noinline void htg_mic_post_copy(struct snd_pcm_substream *substream,
 				void __user *buf, unsigned long bytes)
@@ -212,7 +297,7 @@ noinline void htg_mic_post_copy(struct snd_pcm_substream *substream,
 	struct snd_pcm_runtime *runtime;
 	unsigned long done = 0;
 	unsigned long chunk, chunk_max;
-	u32 frame_bytes, frames;
+	u32 frame_bytes, frames, bytes_per_sample;
 	bool ambient;
 
 	if (!substream || !buf || !bytes)
@@ -250,9 +335,9 @@ noinline void htg_mic_post_copy(struct snd_pcm_substream *substream,
 		return;
 	}
 
-	if (runtime->format != SNDRV_PCM_FORMAT_S16_LE ||
-	    runtime->access != SNDRV_PCM_ACCESS_RW_INTERLEAVED ||
-	    runtime->channels == 0) {
+	bytes_per_sample = htg_mic_bytes_per_sample((u32)runtime->format);
+	if (runtime->access != SNDRV_PCM_ACCESS_RW_INTERLEAVED ||
+	    !bytes_per_sample || runtime->channels == 0) {
 		atomic64_inc(&htg_mic_mismatch_calls);
 		if (clear_user((void __user *)buf, bytes))
 			atomic64_inc(&htg_mic_fault_calls);
@@ -260,7 +345,7 @@ noinline void htg_mic_post_copy(struct snd_pcm_substream *substream,
 		return;
 	}
 
-	frame_bytes = runtime->channels * 2;
+	frame_bytes = runtime->channels * bytes_per_sample;
 	if (!frame_bytes || (bytes % frame_bytes)) {
 		atomic64_inc(&htg_mic_mismatch_calls);
 		if (clear_user((void __user *)buf, bytes))
@@ -304,8 +389,10 @@ noinline void htg_mic_post_copy(struct snd_pcm_substream *substream,
 			memset(htg_mic_out, 0, chunk);
 		}
 
-		htg_mic_generate(htg_mic_out, frames, runtime, ambient,
-				 htg_mic_file_gain, htg_mic_ambient_gain,
+		htg_mic_generate(htg_mic_out, frames, runtime,
+				 (u32)runtime->format, bytes_per_sample,
+				 ambient, htg_mic_file_gain,
+				 htg_mic_ambient_gain,
 				 !!(htg_mic_flags & HTFG_MIC_F_LOOP));
 
 		if (copy_to_user((u8 __user *)buf + done,

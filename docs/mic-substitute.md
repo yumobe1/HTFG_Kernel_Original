@@ -116,7 +116,7 @@ struct htfg_mic_cfg {   /* 32 字节 */
 
 - `drivers/htfg/htg_mic.c`：16 MiB vmalloc 源 PCM（懒分配）+ 1 MiB 输出缓冲；mutex 保护配置/源/位置；计数器 atomic64。
 - 源固定单声道 S16；按 runtime 声道复制，Q32.32 线性插值重采样到 runtime 采样率；`LOOP` 源尾回绕，否则耗尽补零。
-- 只处理 `S16_LE` + `RW_INTERLEAVED`；其他格式 strict 模式 `clear_user` 静音并计 mismatch，不回退真实麦克风。
+- 支持 runtime `S16_LE` / `S24_LE` / `S32_LE` + `RW_INTERLEAVED`；其他格式或非 interleaved 走 strict 模式 `clear_user` 静音并计 mismatch，不回退真实麦克风。
 - 环境声（可选）：先 `copy_from_user` 读回 vendor 刚写入的真实帧，按 `file_gain`/`ambient_gain` 相加、饱和限幅；`AMBIENT=0` 时零额外读回。
 - 防御：`in_interrupt()` / `in_atomic()` 直接返回；`htg_mic_note_mmap/hw` 只做 atomic64_inc，可在 irq disabled 下调用。
 - 超时：`timeout_ms` 到点后下一次 copy/status 自动关闭，返回真实数据。
@@ -156,7 +156,16 @@ struct htfg_mic_cfg {   /* 32 字节 */
 
 - **全局生效**：启用期间所有走该 ASoC PCM 的 capture 都替换；无法按目标 App 区分。自动化应在目标录音前后 enable/disable，并设置 `timeout_ms`。
 - **系统电话上行**不保证；只覆盖 App 内录音。
-- **格式**：v1 仅 S16_LE interleaved；S24/S32/非 interleaved strict 静音。
+- **格式**：runtime 支持 S16_LE/S24_LE/S32_LE interleaved；其他格式/非 interleaved strict 静音。真机 MTK HAL 实测为 S24_LE（48k stereo），因此必须支持 24-bit 容器。
 - **mmap**：若诊断 `copy_calls==0 && mmap_seen>0`，再实现 hw_ptr/dma_area 兜底（irq 上下文、spinlock/原地转换，复杂度和风险更高）。
 - **不能承诺绝对不可检测**：自定义内核本身已影响 verified boot/Play Integrity；新增符号 `htg_mic_*` 会出现在 kallsyms（普通 App 通常只看到名字、地址被 kptr_restrict 隐藏），与既有 `htfg_*` 同级。没有 kprobe/ftrace/运行时 hook、没有新设备/文件/proc/sysfs/printk。
 - **内容层**：固定文件循环重复、多录音流同源属于内容分析，不在本方案处理范围。
+
+## 8. 真机测试记录（2026-12-07）
+
+- **身份/通道**：以 `run-as com.baidu.myapplicationtest` 的 app_process 运行测试 harness，`PING` 返回 `1213482567`；`MIC_CTRL/FEED/STATUS` 可用（内核验签按 uid→packages.list→/data/app 的 base.apk，不要求 APK 映射进进程）。
+- **diag（2s，不启用）**：`copy_calls=107`、`mmap_seen=1`、`hw_calls=107`、`last=48000Hz/2ch/fmt6(S24_LE)/acc3/7680B` → ASoC `copy_user` 主路径确认（mmap 计数不改变结论）。
+- **文件解码/上传**：`/sdcard/约定时长约十来秒.m4a` → 48 kHz 单声道 S16 `987136 B`（493568 帧，约 10.28 s）；分块 FEED 后 `staged_bytes=987136`，无 EFAULT/ENOSPC。
+- **首版 strict S16（commit ddb6ed2）**：enable 成功、`state=1`；507 次 capture copy 全部 `mismatch_calls=507`、`substituted_calls=0`；`substitute.wav` 全 0（RMS 0.00），`control.wav` 为真实环境声（RMS 22.55）→ 根因确认为 runtime `S24_LE`，不是权限、通道或解码问题。
+- **本地修复（待重编刷入）**：`htg_mic.c` 增加 `S24_LE`/`S32_LE` 输出支持——源单声道 S16 分别左移 8/16 位放入 32-bit 容器的低 24 位/32 位，环境声按对应格式读回、混音、饱和限幅。依据：ALSA `S24_LE` 定义为 32-bit 容器低 3 字节；MTK `default_read_copy` 对 DMA 区做原样 `copy_to_user`，HAL 按 `S24_LE` 解释，故按低 24 位写入。
+- **复测判据**：`substituted_calls>0`、`mismatch_calls=0`；`substitute.wav` 与 `source.pcm` 相关且 RMS 量级一致；`control.wav` 不相关；`state` 在录音期间保持 1。
