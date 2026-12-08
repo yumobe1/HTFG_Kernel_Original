@@ -187,20 +187,12 @@ static void htg_mic_store_raw(u8 *out, size_t index, s32 value, u32 format)
 }
 
 /*
- * One LSB of the source S16 domain.  The tail dither is inaudible but keeps
- * the output from being an exact zero run, which some apps treat as a dead
- * microphone and abort the recording.
+ * Cheap xorshift32 PRNG.  All dither users run under htg_mic_lock from
+ * htg_mic_generate(), so the state needs no extra lock.
  */
-#define HTFG_MIC_DITHER_LSB	1
-
 static u32 htg_mic_dither_state = 0x9e3779b9u;
 
-/*
- * Cheap xorshift dither for the non-ambient tail, one LSB of the source S16
- * domain (S24/S32 scaled by htg_mic_file_raw()).  Called from
- * htg_mic_generate() under htg_mic_lock, so the state needs no extra lock.
- */
-static s32 htg_mic_dither_sample(u32 format)
+static u32 htg_mic_dither_next(void)
 {
 	u32 x = htg_mic_dither_state;
 
@@ -208,37 +200,80 @@ static s32 htg_mic_dither_sample(u32 format)
 	x ^= x >> 17;
 	x ^= x << 5;
 	htg_mic_dither_state = x;
+	return x;
+}
 
-	return htg_mic_file_raw((x & 1) ? HTFG_MIC_DITHER_LSB :
-				-HTFG_MIC_DITHER_LSB, format);
+/*
+ * Runtime-domain dither for pure-replacement file frames (one value per
+ * channel).  It fills the low bits of a 24/32-bit container that a mono S16
+ * source would otherwise leave at zero, and makes the channels independent.
+ * Amplitude stays around one source S16 LSB (about -90 to -96 dBFS) and
+ * mostly disappears when a 24/32-bit capture is converted to 16-bit.
+ */
+static s32 htg_mic_file_dither(u32 format)
+{
+	u32 x = htg_mic_dither_next();
+
+	switch (format) {
+	case SNDRV_PCM_FORMAT_S16_LE:
+		return (x & 1) ? 1 : -1;
+	case SNDRV_PCM_FORMAT_S24_LE:
+		return (s32)(x & 0xff) - 128;
+	default:	/* SNDRV_PCM_FORMAT_S32_LE */
+		return (s32)(x & 0xffff) - 32768;
+	}
+}
+
+/*
+ * Tail dither magnitude for the non-ambient source-exhausted tail.  The sign
+ * is shared by all channels (see htg_mic_emit_tail) so a stereo to mono
+ * downmix cannot cancel the dither; the magnitude is per channel and keeps
+ * the low bits randomized.  S24/S32 magnitudes stay >= one source S16 LSB
+ * so the value survives a 24/32 -> 16 bit conversion.
+ */
+static s32 htg_mic_tail_mag(u32 format)
+{
+	u32 x = htg_mic_dither_next();
+
+	switch (format) {
+	case SNDRV_PCM_FORMAT_S16_LE:
+		return 1 + (s32)(x & 3);
+	case SNDRV_PCM_FORMAT_S24_LE:
+		return (s32)(256 + (x & 0xff));
+	default:	/* SNDRV_PCM_FORMAT_S32_LE */
+		return (s32)(65536 + (x & 0xffff));
+	}
 }
 
 /*
  * Emit one source-exhausted frame.  In ambient mode @out already holds the
- * real capture sample, so keep it at ambient_gain without dither; otherwise
- * the frame is just the dither.  The file part is always silent here
- * (non-loop source exhausted).
+ * real capture sample, so keep it at ambient_gain without dither.  Otherwise
+ * the frame is sign * per-channel magnitude: one shared sign per frame
+ * prevents a stereo-to-mono downmix from cancelling the dither, while the
+ * per-channel magnitude keeps the low bits random and breaks L==R.  The file
+ * part is always silent here (non-loop source exhausted).
  */
 static void htg_mic_emit_tail(u8 *out, u32 frame, u32 channels, u32 format,
 			      bool ambient, u32 ambient_gain)
 {
-	s32 dither = 0;
+	bool dither = !(ambient && ambient_gain);
+	s32 sign = 0;
 	u32 ch;
 
-	if (!ambient || !ambient_gain)
-		dither = htg_mic_dither_sample(format);
+	if (dither)
+		sign = (htg_mic_dither_next() & 1) ? 1 : -1;
 
 	for (ch = 0; ch < channels; ch++) {
 		size_t pos = (size_t)frame * channels + ch;
 		s32 out_raw;
 
-		if (ambient && ambient_gain) {
+		if (!dither) {
 			s32 real = htg_mic_load_raw(out, pos, format);
 
 			out_raw = htg_mic_clamp_raw(
 				htg_mic_scale_raw(real, ambient_gain), format);
 		} else {
-			out_raw = dither;
+			out_raw = sign * htg_mic_tail_mag(format);
 		}
 		htg_mic_store_raw(out, pos, out_raw, format);
 	}
@@ -325,7 +360,9 @@ static void htg_mic_generate(u8 *out, u32 frames,
 					htg_mic_scale_raw(real, ambient_gain),
 					format);
 			} else {
-				out_raw = htg_mic_clamp_raw(file_out, format);
+				out_raw = htg_mic_clamp_raw(
+					(s64)file_out +
+					htg_mic_file_dither(format), format);
 			}
 			htg_mic_store_raw(out, pos, out_raw, format);
 		}

@@ -6,7 +6,7 @@
 
 区域截屏（op 7/8/9）见上级项目的 `docs/第6步_区域截屏.md`；充电控制（op 10）见本仓库 `docs/charge-control.md`（无状态执行器：App 决定策略，内核查询/停止/恢复 MMI 用户开关；停止为“彻底停充”——再切断充电器输入，手机改用电池供电、电量下降；停充期间把充电器类 `power_supply` 的 `ONLINE` 对用户态上报为 0，让系统 UI 与 API 同真正拔线一致）。
 
-麦克风替换（op 13/14/15）见本仓库 `docs/mic-substitute.md`：App 把预录音频解码为单声道 S16 后上传，内核在 ASoC `snd_soc_pcm_component_copy_user()` 返回后按 runtime 样本格式（S16/S24/S32_LE）覆盖 capture 数据；启用期间全局生效，默认纯替换，环境声混音为可选开关（默认关闭）。源默认不循环，`AMBIENT` 关闭时尾部叠加 ±1 LSB 抖动避免全 0 被误判为麦克风无数据，`AMBIENT` 开启时尾部保持环境声混音（不叠加抖动）；调用方每次新录音前用 `REWIND` 把位置归零（内核不自动判断录音边界）。
+麦克风替换（op 13/14/15）见本仓库 `docs/mic-substitute.md`：App 把预录音频解码为单声道 S16 后上传，内核在 ASoC `snd_soc_pcm_component_copy_user()` 返回后按 runtime 样本格式（S16/S24/S32_LE）覆盖 capture 数据；启用期间全局生效，默认纯替换，环境声混音为可选开关（内核默认关闭；UI_Fetch_KM 页面默认开启，增益 200）。源默认不循环，`AMBIENT` 关闭时尾部叠加“每帧共享符号 + 每声道独立幅度”的随机抖动（S16 1..4、S24 256..511、S32 65536..131071）避免全 0 被误判为麦克风无数据，同时避免 mono 下混抵消；纯替换的文件段也叠加每声道独立的 runtime 域 LSB 抖动以消除低位/声道指纹；`AMBIENT` 开启时尾部保持环境声混音（不叠加抖动）；调用方每次新录音前用 `REWIND` 把位置归零（内核不自动判断录音边界）。
 
 > 状态：**仓库保持 public 进行云构建**。公开 runner 为 4 vCPU / 16 GiB；full LTO + KASAN 需要这个配置（私有 Free 计划只有 2 vCPU / 7.7 GiB，链接会被打挂，实测 63 分钟后在 `Build Kernel Stock` 被杀）。原厂 `boot.img` 被 `.gitignore` 排除，不随仓库上传。由用户自行构建、刷机、真机验证。
 

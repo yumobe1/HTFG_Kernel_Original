@@ -103,7 +103,7 @@ struct htfg_mic_cfg {   /* 32 字节 */
 | `substituted_calls/bytes` | 实际替换次数/字节数 |
 | `mismatch_calls` | 格式不支持（strict 静音） |
 | `fault_calls` | `copy_to/from_user` 失败 |
-| `silence_frames` | 源耗尽帧数（`AMBIENT` 关闭时为 ±1 LSB 抖动；开启时为环境声混音） |
+| `silence_frames` | 源耗尽帧数（`AMBIENT` 关闭时为共享符号 + 每声道幅度的随机抖动；开启时为环境声混音） |
 | `mmap_seen` / `hw_calls` | 诊断 HAL 走 mmap / hw_ptr 的次数 |
 | `last_rate/channels/format/access/bytes` | 最近一次 capture 参数 |
 | `state/flags/staged_bytes/capacity/timeout_left_ms/gen` | 配置状态 |
@@ -118,7 +118,7 @@ struct htfg_mic_cfg {   /* 32 字节 */
 ## 3. 内核实现要点
 
 - `drivers/htfg/htg_mic.c`：16 MiB vmalloc 源 PCM（懒分配）+ 1 MiB 输出缓冲；mutex 保护配置/源/位置；计数器 atomic64。
-- 源固定单声道 S16；按 runtime 声道复制，Q32.32 线性插值重采样到 runtime 采样率；`LOOP` 源尾回绕；不循环且 `AMBIENT` 关闭时，文件声部为静音，尾部输出 ±1 LSB 源域（S16）抖动（S24/S32 等比缩放），避免全 0 被目标 App 当成麦克风无数据；`AMBIENT` 开启时尾部继续按 `ambient_gain` 混入真实环境声，不再叠加抖动。
+- 源固定单声道 S16；按 runtime 声道复制，Q32.32 线性插值重采样到 runtime 采样率；`LOOP` 源尾回绕；不循环且 `AMBIENT` 关闭时，文件声部为静音，尾部输出“每帧共享符号 + 每声道独立幅度”的随机抖动（S16 1..4、S24 256..511、S32 65536..131071）：共享符号避免 stereo→mono 下混时抵消，每声道幅度/随机低位打破 L==R 与“256 倍数”特征，幅度仍远低于可听噪声；`AMBIENT` 开启时尾部继续按 `ambient_gain` 混入真实环境声，不再叠加抖动。纯替换（`AMBIENT` 关闭）的文件播放段同样叠加每声道独立的 runtime 域 LSB 抖动（S16 ±1、S24 约 ±128、S32 约 ±32768），用于消除 24/32-bit 输出“低位恒 0、声道完全相同”的指纹；该抖动经 24→16 转换后基本消失，不影响 16-bit 目标 App。
 - 支持 runtime `S16_LE` / `S24_LE` / `S32_LE` + `RW_INTERLEAVED`；其他格式或非 interleaved 走 strict 模式 `clear_user` 静音并计 mismatch，不回退真实麦克风。
 - 环境声（可选）：先 `copy_from_user` 读回 vendor 刚写入的真实帧，按 `file_gain`/`ambient_gain` 相加、饱和限幅；`AMBIENT=0` 时零额外读回。
 - 防御：`in_interrupt()` / `in_atomic()` 直接返回；`htg_mic_note_mmap/hw` 只做 atomic64_inc，可在 irq disabled 下调用。
@@ -136,7 +136,8 @@ struct htfg_mic_cfg {   /* 32 字节 */
 - 主实现：`UI_Fetch_KM`
   - `com.huantian.kernelcontrol.mic.HT_MicSubstitute`：纯 Java `Os.mmap` + `Os.prctl`，三个内部映射文件（op/cfg+status/1 MiB PCM）；`enable()` 不循环，`rewind()` 只把源位置归零。
   - `com.huantian.kernelcontrol.mic.AudioFileDecoder`：`MediaExtractor` + `MediaCodec` 解码为单声道 S16 PCM；保留源采样率；上限 16 MiB。
-  - `com.huantian.activity.MicSubstituteActivity`：页面打开自动加载 `assets/音源文件.m4a`（或 `SOURCE_FILE_OVERRIDE`）、解码、上传、启用、环境声开关/增益、`回到开头`、状态、15 秒自录验证（自录前自动 rewind，用于覆盖音源结束后的尾部）。
+  - `com.huantian.activity.MicSubstituteActivity`：页面打开自动加载 `assets/音源文件.m4a`（或 `SOURCE_FILE_OVERRIDE`）、解码、上传、启用、环境声开关/增益（页面默认开启，增益 200）、`回到开头`、状态、15 秒自录验证（自录前自动 rewind，用于覆盖音源结束后的尾部）。页面销毁时关闭替换并删除本页生成的 `mic_src.pcm`/assets 副本；`files/mic` 与 `external/mic` 已从 Auto Backup/data-transfer 规则排除。
+  - `com.huantian.kernelcontrol.mic.HT_MicManager`：脚本用静态会话封装。`start(Context, File)` 每次换新音源：**解码 → 停止旧替换 → `flush` → 分块 `feed` → `enable`**（ENABLE 归零，从头播放）；先解码可保证解码失败时旧会话不受影响，但解码完成到启用之间仍有一小段真实麦克风窗口。`close()` 停止 → `flush` → 释放映射 → 删除临时 PCM。默认环境声开启（增益 200）、5 分钟超时；可重载传入 `ambient/ambientGain/fileGain/timeoutMs`。所有公开方法不抛异常，成功返回 0，失败返回负 errno（本地错误 -EINVAL/-ENOENT/-EIO；解码结果超过 16 MiB 为 -EFBIG）。冷验签（通道级 -EINVAL）在内部做有限重试（status 预热约 300 ms + 操作 3×20 ms）。失败阶段语义：参数/文件/解码/截断失败发生在停止旧会话之前，旧会话保持启用；`flush/feed/enable` 失败会尽力关闭替换，旧会话可能已被停止——不要在 `start` 失败后无条件 `close()`。`HT_MicSubstitute` 的映射文件名固定，同一进程只应存在一个实例（多进程各建一份会互相覆盖参数）；脚本统一用本类。
 - **每次新录音从开头**由调用方显式保证：脚本在触发目标录音手势前调用 `rewind()`；测试页在每次微信长按前点「回到开头」。内核不做 START 自动归零，避免超长录音中途重启输入流时重播音源。
 - 测试页：`MyApplication` 的 `MicSubstituteTestActivity`（`--ez auto true --ei ambient 0|1`）自动跑 diag/substitute/control，写 `mic_truth.json` 与 WAV。
 - 分析：`tools/calib/mic_check.py <calib_dir>`，纯 stdlib，检查路径计数、440Hz 能量占比、control 负样本。
@@ -151,8 +152,9 @@ struct htfg_mic_cfg {   /* 32 字节 */
 | 环境声（可选） | `AMBIENT=1/ambient_gain=200` 与 0 对比 | 开启后背景 RMS 变大；`UPDATE` 热切换不重置位置 |
 | 负样本 | control 3s | 440Hz 不占优 |
 | 循环（可选 LOOP） | 2s 源 + 5s 录音，带 LOOP | 440Hz 持续、接缝可接受 |
-| 不循环尾段 | 2s 源 + 5s 录音，不带 LOOP | 前 2s 有音源，后 3s 接近静音但不是全 0（±1 LSB 抖动）；`silence_frames>0` |
+| 不循环尾段 | 2s 源 + 5s 录音，不带 LOOP | 前 2s 有音源，后 3s 接近静音但不是全 0（共享符号 + 每声道幅度随机抖动，S16 1..4 LSB）；`silence_frames>0` |
 | 尾段环境声 | 同上 + `AMBIENT=1/ambient_gain=200` | 后 3s 为环境声混音，不叠加抖动 |
+| 比特级指纹（可选） | 纯替换（`AMBIENT=0`），以 24/32-bit 或 float 抓取 | 样本低位非恒 0、L/R 不完全相同；16-bit 路径仍为原音源 |
 | 微信超长不报错 | 10s 源 + 15s 微信语音，AMBIENT=0 | 第 10 秒后不出现“录制错误”；尾部听感静音 |
 | 每次回到开头 | 录 5s → `REWIND` → 再录 5s | 第二段开头与源 0 相关；REWIND 后 `srcPosFrames=0` |
 | 无自动归零 | 不调用 REWIND，连续两段 | 第二段接着上一段位置（确认内核没有按 START 自动归零） |
@@ -164,11 +166,14 @@ struct htfg_mic_cfg {   /* 32 字节 */
 ## 7. 边界与风险
 
 - **全局生效**：启用期间所有走该 ASoC PCM 的 capture 都替换；无法按目标 App 区分。自动化应在目标录音前后 enable/disable，并设置 `timeout_ms`。
+- **timeout=0 的风险**：内核时间窗（构建有效期）到期后控制面全部返回 `-EINVAL`，无法再关闭；若以 `timeout_ms=0` 启用，替换会一直持续到重启。生产脚本应始终使用有限的 timeout（`HT_MicManager` 默认 5 分钟）。
+- **单一源位置**：`src_acc` 是全局单例。多个 App/客户端共享同一条 AudioFlinger RecordThread（同一条 HAL capture 流）时，每周期只拉取一次，内容一致；若同时存在两条独立 HAL capture substream（不同 source/采样率），两路会交替消费同一位置，各拿到“隔段”音源。本方案按“目标 App 单路录音”设计，启用窗口内应避免两路独立录音同时进行。
 - **系统电话上行**不保证；只覆盖 App 内录音。
 - **格式**：runtime 支持 S16_LE/S24_LE/S32_LE interleaved；其他格式/非 interleaved strict 静音。真机 MTK HAL 实测为 S24_LE（48k stereo），因此必须支持 24-bit 容器。
 - **mmap**：若诊断 `copy_calls==0 && mmap_seen>0`，再实现 hw_ptr/dma_area 兜底（irq 上下文、spinlock/原地转换，复杂度和风险更高）。
 - **不能承诺绝对不可检测**：自定义内核本身已影响 verified boot/Play Integrity；新增符号 `htg_mic_*` 会出现在 kallsyms（普通 App 通常只看到名字、地址被 kptr_restrict 隐藏），与既有 `htfg_*` 同级。没有 kprobe/ftrace/运行时 hook、没有新设备/文件/proc/sysfs/printk。
 - **显式重置**：内核不自动判断录音边界；调用方忘记在每次新录音前 `REWIND` 时，第二段会接着上一段位置。这是刻意设计，用来避免超长录音中途输入流重启时重播音源。
+- **比特级指纹**：纯替换模式已在文件播放段加每声道独立的 runtime 域 LSB 抖动、尾部改为“每帧共享符号 + 每声道独立幅度”的随机抖动（S16 1..4、S24 256..511、S32 65536..131071），避免 24/32-bit 输出出现“低位恒 0、L==R”的固定特征，也避免 mono 下混把尾部的 L/R 抖动抵消；抖动幅度约 -78～-96 dBFS。环境声开启时真实样本本身提供低位噪声。
 - **内容层**：固定文件重复、多录音同源属于内容分析，不在本方案处理范围。
 
 ## 8. 真机测试记录（2026-12-07）
