@@ -342,9 +342,10 @@ struct htfg_screen_info {
  * 环境声：AMBIENT=1 且 ambient_gain>0 时，先读回 vendor 刚写入的真实帧，
  * 按 file_gain/ambient_gain 相加并饱和限幅；默认关闭（0）。
  *
- * 源耗尽：带 LOOP 时回绕；不带 LOOP 时文件声部为静音，AMBIENT 开启时尾部
- * 继续按 ambient_gain 混入真实环境声。每次新录音前由调用方发 REWIND 把
- * 位置归零（内核不自动判断录音边界）。
+ * 源耗尽：带 LOOP 时回绕；不带 LOOP 且 AMBIENT 关闭时，文件声部为静音，
+ * 尾部输出 ±1 LSB 源域抖动（避免目标 App 把全 0 当成麦克风无数据）；
+ * AMBIENT 开启时尾部继续按 ambient_gain 混入真实环境声（不再叠加抖动）。
+ * 每次新录音前由调用方发 REWIND 把位置归零（内核不自动判断录音边界）。
  */
 #define HTFG_OP_MIC_CTRL	13	/* 查询/启用/热更新/关闭 */
 #define HTFG_OP_MIC_FEED	14	/* 顺序追加源 PCM 块 */

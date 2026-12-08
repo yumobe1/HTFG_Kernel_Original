@@ -187,15 +187,46 @@ static void htg_mic_store_raw(u8 *out, size_t index, s32 value, u32 format)
 }
 
 /*
+ * One LSB of the source S16 domain.  The tail dither is inaudible but keeps
+ * the output from being an exact zero run, which some apps treat as a dead
+ * microphone and abort the recording.
+ */
+#define HTFG_MIC_DITHER_LSB	1
+
+static u32 htg_mic_dither_state = 0x9e3779b9u;
+
+/*
+ * Cheap xorshift dither for the non-ambient tail, one LSB of the source S16
+ * domain (S24/S32 scaled by htg_mic_file_raw()).  Called from
+ * htg_mic_generate() under htg_mic_lock, so the state needs no extra lock.
+ */
+static s32 htg_mic_dither_sample(u32 format)
+{
+	u32 x = htg_mic_dither_state;
+
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	htg_mic_dither_state = x;
+
+	return htg_mic_file_raw((x & 1) ? HTFG_MIC_DITHER_LSB :
+				-HTFG_MIC_DITHER_LSB, format);
+}
+
+/*
  * Emit one source-exhausted frame.  In ambient mode @out already holds the
- * real capture sample, so keep it at ambient_gain instead of clearing it;
- * otherwise the frame is digital silence.  The file part is always silent
- * here (non-loop source exhausted).
+ * real capture sample, so keep it at ambient_gain without dither; otherwise
+ * the frame is just the dither.  The file part is always silent here
+ * (non-loop source exhausted).
  */
 static void htg_mic_emit_tail(u8 *out, u32 frame, u32 channels, u32 format,
 			      bool ambient, u32 ambient_gain)
 {
+	s32 dither = 0;
 	u32 ch;
+
+	if (!ambient || !ambient_gain)
+		dither = htg_mic_dither_sample(format);
 
 	for (ch = 0; ch < channels; ch++) {
 		size_t pos = (size_t)frame * channels + ch;
@@ -207,7 +238,7 @@ static void htg_mic_emit_tail(u8 *out, u32 frame, u32 channels, u32 format,
 			out_raw = htg_mic_clamp_raw(
 				htg_mic_scale_raw(real, ambient_gain), format);
 		} else {
-			out_raw = 0;
+			out_raw = dither;
 		}
 		htg_mic_store_raw(out, pos, out_raw, format);
 	}

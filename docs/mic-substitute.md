@@ -103,7 +103,7 @@ struct htfg_mic_cfg {   /* 32 字节 */
 | `substituted_calls/bytes` | 实际替换次数/字节数 |
 | `mismatch_calls` | 格式不支持（strict 静音） |
 | `fault_calls` | `copy_to/from_user` 失败 |
-| `silence_frames` | 源耗尽帧数（文件声部为 0；开启环境声时该帧仍含环境声） |
+| `silence_frames` | 源耗尽帧数（`AMBIENT` 关闭时为 ±1 LSB 抖动；开启时为环境声混音） |
 | `mmap_seen` / `hw_calls` | 诊断 HAL 走 mmap / hw_ptr 的次数 |
 | `last_rate/channels/format/access/bytes` | 最近一次 capture 参数 |
 | `state/flags/staged_bytes/capacity/timeout_left_ms/gen` | 配置状态 |
@@ -118,7 +118,7 @@ struct htfg_mic_cfg {   /* 32 字节 */
 ## 3. 内核实现要点
 
 - `drivers/htfg/htg_mic.c`：16 MiB vmalloc 源 PCM（懒分配）+ 1 MiB 输出缓冲；mutex 保护配置/源/位置；计数器 atomic64。
-- 源固定单声道 S16；按 runtime 声道复制，Q32.32 线性插值重采样到 runtime 采样率；`LOOP` 源尾回绕；不循环时文件声部为静音，`AMBIENT` 开启时尾部继续按 `ambient_gain` 混入真实环境声（不再把环境声一起清掉）。
+- 源固定单声道 S16；按 runtime 声道复制，Q32.32 线性插值重采样到 runtime 采样率；`LOOP` 源尾回绕；不循环且 `AMBIENT` 关闭时，文件声部为静音，尾部输出 ±1 LSB 源域（S16）抖动（S24/S32 等比缩放），避免全 0 被目标 App 当成麦克风无数据；`AMBIENT` 开启时尾部继续按 `ambient_gain` 混入真实环境声，不再叠加抖动。
 - 支持 runtime `S16_LE` / `S24_LE` / `S32_LE` + `RW_INTERLEAVED`；其他格式或非 interleaved 走 strict 模式 `clear_user` 静音并计 mismatch，不回退真实麦克风。
 - 环境声（可选）：先 `copy_from_user` 读回 vendor 刚写入的真实帧，按 `file_gain`/`ambient_gain` 相加、饱和限幅；`AMBIENT=0` 时零额外读回。
 - 防御：`in_interrupt()` / `in_atomic()` 直接返回；`htg_mic_note_mmap/hw` 只做 atomic64_inc，可在 irq disabled 下调用。
@@ -136,7 +136,7 @@ struct htfg_mic_cfg {   /* 32 字节 */
 - 主实现：`UI_Fetch_KM`
   - `com.huantian.kernelcontrol.mic.HT_MicSubstitute`：纯 Java `Os.mmap` + `Os.prctl`，三个内部映射文件（op/cfg+status/1 MiB PCM）；`enable()` 不循环，`rewind()` 只把源位置归零。
   - `com.huantian.kernelcontrol.mic.AudioFileDecoder`：`MediaExtractor` + `MediaCodec` 解码为单声道 S16 PCM；保留源采样率；上限 16 MiB。
-  - `com.huantian.activity.MicSubstituteActivity`：页面打开自动加载 `assets/音源文件.m4a`（或 `SOURCE_FILE_OVERRIDE`）、解码、上传、启用、环境声开关/增益、`回到开头`、状态、5 秒自录验证（自录前自动 rewind）。
+  - `com.huantian.activity.MicSubstituteActivity`：页面打开自动加载 `assets/音源文件.m4a`（或 `SOURCE_FILE_OVERRIDE`）、解码、上传、启用、环境声开关/增益、`回到开头`、状态、15 秒自录验证（自录前自动 rewind，用于覆盖音源结束后的尾部）。
 - **每次新录音从开头**由调用方显式保证：脚本在触发目标录音手势前调用 `rewind()`；测试页在每次微信长按前点「回到开头」。内核不做 START 自动归零，避免超长录音中途重启输入流时重播音源。
 - 测试页：`MyApplication` 的 `MicSubstituteTestActivity`（`--ez auto true --ei ambient 0|1`）自动跑 diag/substitute/control，写 `mic_truth.json` 与 WAV。
 - 分析：`tools/calib/mic_check.py <calib_dir>`，纯 stdlib，检查路径计数、440Hz 能量占比、control 负样本。
@@ -151,8 +151,9 @@ struct htfg_mic_cfg {   /* 32 字节 */
 | 环境声（可选） | `AMBIENT=1/ambient_gain=200` 与 0 对比 | 开启后背景 RMS 变大；`UPDATE` 热切换不重置位置 |
 | 负样本 | control 3s | 440Hz 不占优 |
 | 循环（可选 LOOP） | 2s 源 + 5s 录音，带 LOOP | 440Hz 持续、接缝可接受 |
-| 不循环尾段 | 2s 源 + 5s 录音，不带 LOOP | 前 2s 有音源，后 3s 文件声部静音；`silence_frames>0` |
-| 尾段环境声 | 同上 + `AMBIENT=1/ambient_gain=200` | 后 3s 不是数字静音，环境声按增益保留 |
+| 不循环尾段 | 2s 源 + 5s 录音，不带 LOOP | 前 2s 有音源，后 3s 接近静音但不是全 0（±1 LSB 抖动）；`silence_frames>0` |
+| 尾段环境声 | 同上 + `AMBIENT=1/ambient_gain=200` | 后 3s 为环境声混音，不叠加抖动 |
+| 微信超长不报错 | 10s 源 + 15s 微信语音，AMBIENT=0 | 第 10 秒后不出现“录制错误”；尾部听感静音 |
 | 每次回到开头 | 录 5s → `REWIND` → 再录 5s | 第二段开头与源 0 相关；REWIND 后 `srcPosFrames=0` |
 | 无自动归零 | 不调用 REWIND，连续两段 | 第二段接着上一段位置（确认内核没有按 START 自动归零） |
 | 关闭恢复 | disable 后 3s | 回到真实环境声 |
