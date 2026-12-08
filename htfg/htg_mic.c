@@ -187,6 +187,33 @@ static void htg_mic_store_raw(u8 *out, size_t index, s32 value, u32 format)
 }
 
 /*
+ * Emit one source-exhausted frame.  In ambient mode @out already holds the
+ * real capture sample, so keep it at ambient_gain instead of clearing it;
+ * otherwise the frame is digital silence.  The file part is always silent
+ * here (non-loop source exhausted).
+ */
+static void htg_mic_emit_tail(u8 *out, u32 frame, u32 channels, u32 format,
+			      bool ambient, u32 ambient_gain)
+{
+	u32 ch;
+
+	for (ch = 0; ch < channels; ch++) {
+		size_t pos = (size_t)frame * channels + ch;
+		s32 out_raw;
+
+		if (ambient && ambient_gain) {
+			s32 real = htg_mic_load_raw(out, pos, format);
+
+			out_raw = htg_mic_clamp_raw(
+				htg_mic_scale_raw(real, ambient_gain), format);
+		} else {
+			out_raw = 0;
+		}
+		htg_mic_store_raw(out, pos, out_raw, format);
+	}
+}
+
+/*
  * Generate @frames output frames into @out.  @out is interleaved in the
  * runtime format (S16_LE / S24_LE / S32_LE) with @runtime->channels channels
  * and may already contain the real capture data (ambient mode).  The source
@@ -223,10 +250,8 @@ static void htg_mic_generate(u8 *out, u32 frames,
 		s32 sample, file_out;
 
 		if (exhausted) {
-			for (ch = 0; ch < channels; ch++)
-				htg_mic_store_raw(out,
-						  (size_t)i * channels + ch,
-						  0, format);
+			htg_mic_emit_tail(out, i, channels, format,
+					  ambient, ambient_gain);
 			silence++;
 			continue;
 		}
@@ -237,10 +262,8 @@ static void htg_mic_generate(u8 *out, u32 frames,
 		if (idx >= src_frames) {
 			if (!loop) {
 				exhausted = true;
-				for (ch = 0; ch < channels; ch++)
-					htg_mic_store_raw(out,
-							  (size_t)i * channels + ch,
-							  0, format);
+				htg_mic_emit_tail(out, i, channels, format,
+						  ambient, ambient_gain);
 				silence++;
 				continue;
 			}
@@ -430,7 +453,7 @@ void htg_mic_op_ctrl(struct htfg_op *kop)
 {
 	struct htfg_mic_cfg cfg;
 	u32 flags;
-	bool enable, update, flush;
+	bool enable, update, flush, rewind;
 
 	kop->out = 0;
 	kop->count = 0;
@@ -461,9 +484,21 @@ void htg_mic_op_ctrl(struct htfg_op *kop)
 	enable = !!(flags & HTFG_MIC_F_ENABLE);
 	update = !!(flags & HTFG_MIC_F_UPDATE);
 	flush = !!(flags & HTFG_MIC_F_FLUSH);
+	rewind = !!(flags & HTFG_MIC_F_REWIND);
 
-	if ((enable && update) || (flush && (enable || update))) {
+	if ((enable && update) || (flush && (enable || update)) ||
+	    (rewind && (enable || update || flush))) {
 		kop->out = (u32)-EINVAL;
+		return;
+	}
+
+	if (rewind) {
+		mutex_lock(&htg_mic_lock);
+		if (htg_mic_expired_locked())
+			htg_mic_disable_locked();
+		htg_mic_src_acc = 0;
+		kop->count = htg_mic_enabled ? 1 : 0;
+		mutex_unlock(&htg_mic_lock);
 		return;
 	}
 

@@ -66,6 +66,7 @@ if (component->driver->copy_user)
 #define HTFG_MIC_F_FLUSH   (1u << 2)
 #define HTFG_MIC_F_AMBIENT (1u << 3)
 #define HTFG_MIC_F_UPDATE  (1u << 4)
+#define HTFG_MIC_F_REWIND  (1u << 5)
 
 struct htfg_mic_cfg {   /* 32 字节 */
 	uint32_t size;         /* 32 */
@@ -82,7 +83,8 @@ struct htfg_mic_cfg {   /* 32 字节 */
 - `ENABLE`：启用，位置归零；`AMBIENT=0` 或 `ambient_gain=0` 为纯替换。
 - `UPDATE`：只热更新 `LOOP`/`AMBIENT`/两个 gain，不改启用状态、不重置位置；不需要重传 PCM。
 - `FLUSH`：清空已上传 PCM/位置/替换计数；启用中返回 `-EBUSY`；不能与 `ENABLE`/`UPDATE` 组合。
-- 不带 `ENABLE`/`UPDATE`：关闭（保留已上传 PCM，下次 ENABLE 从 0 开始）。
+- `REWIND`：只把源位置归零，不改启用状态/`LOOP`/`AMBIENT`/gain/timeout；启用中调用从下一次采集开始从头播放；不能与 `ENABLE`/`UPDATE`/`FLUSH` 组合。**每次新录音前由调用方显式调用**；内核不自动判断录音边界。
+- 不带 `ENABLE`/`UPDATE`/`REWIND`：关闭（保留已上传 PCM，下次 ENABLE 从 0 开始）。
 
 ### op 14 `HTFG_OP_MIC_FEED`
 
@@ -96,11 +98,12 @@ struct htfg_mic_cfg {   /* 32 字节 */
 
 | 字段 | 含义 |
 |---|---|
+| `src_pos_frames` | 源已消费帧；`REWIND` 后为 0 |
 | `copy_calls` | 桥后处理被调用的次数（无论是否启用） |
 | `substituted_calls/bytes` | 实际替换次数/字节数 |
 | `mismatch_calls` | 格式不支持（strict 静音） |
 | `fault_calls` | `copy_to/from_user` 失败 |
-| `silence_frames` | 源耗尽补零 |
+| `silence_frames` | 源耗尽帧数（文件声部为 0；开启环境声时该帧仍含环境声） |
 | `mmap_seen` / `hw_calls` | 诊断 HAL 走 mmap / hw_ptr 的次数 |
 | `last_rate/channels/format/access/bytes` | 最近一次 capture 参数 |
 | `state/flags/staged_bytes/capacity/timeout_left_ms/gen` | 配置状态 |
@@ -115,7 +118,7 @@ struct htfg_mic_cfg {   /* 32 字节 */
 ## 3. 内核实现要点
 
 - `drivers/htfg/htg_mic.c`：16 MiB vmalloc 源 PCM（懒分配）+ 1 MiB 输出缓冲；mutex 保护配置/源/位置；计数器 atomic64。
-- 源固定单声道 S16；按 runtime 声道复制，Q32.32 线性插值重采样到 runtime 采样率；`LOOP` 源尾回绕，否则耗尽补零。
+- 源固定单声道 S16；按 runtime 声道复制，Q32.32 线性插值重采样到 runtime 采样率；`LOOP` 源尾回绕；不循环时文件声部为静音，`AMBIENT` 开启时尾部继续按 `ambient_gain` 混入真实环境声（不再把环境声一起清掉）。
 - 支持 runtime `S16_LE` / `S24_LE` / `S32_LE` + `RW_INTERLEAVED`；其他格式或非 interleaved 走 strict 模式 `clear_user` 静音并计 mismatch，不回退真实麦克风。
 - 环境声（可选）：先 `copy_from_user` 读回 vendor 刚写入的真实帧，按 `file_gain`/`ambient_gain` 相加、饱和限幅；`AMBIENT=0` 时零额外读回。
 - 防御：`in_interrupt()` / `in_atomic()` 直接返回；`htg_mic_note_mmap/hw` 只做 atomic64_inc，可在 irq disabled 下调用。
@@ -131,9 +134,10 @@ struct htfg_mic_cfg {   /* 32 字节 */
 ## 5. Android 客户端
 
 - 主实现：`UI_Fetch_KM`
-  - `com.huantian.kernelcontrol.mic.HT_MicSubstitute`：纯 Java `Os.mmap` + `Os.prctl`，三个内部映射文件（op/cfg+status/1 MiB PCM）。
+  - `com.huantian.kernelcontrol.mic.HT_MicSubstitute`：纯 Java `Os.mmap` + `Os.prctl`，三个内部映射文件（op/cfg+status/1 MiB PCM）；`enable()` 不循环，`rewind()` 只把源位置归零。
   - `com.huantian.kernelcontrol.mic.AudioFileDecoder`：`MediaExtractor` + `MediaCodec` 解码为单声道 S16 PCM；保留源采样率；上限 16 MiB。
-  - `com.huantian.activity.MicSubstituteActivity`：选文件、解码、上传、启用、环境声开关/增益、状态、5 秒自录验证。
+  - `com.huantian.activity.MicSubstituteActivity`：页面打开自动加载 `assets/音源文件.m4a`（或 `SOURCE_FILE_OVERRIDE`）、解码、上传、启用、环境声开关/增益、`回到开头`、状态、5 秒自录验证（自录前自动 rewind）。
+- **每次新录音从开头**由调用方显式保证：脚本在触发目标录音手势前调用 `rewind()`；测试页在每次微信长按前点「回到开头」。内核不做 START 自动归零，避免超长录音中途重启输入流时重播音源。
 - 测试页：`MyApplication` 的 `MicSubstituteTestActivity`（`--ez auto true --ei ambient 0|1`）自动跑 diag/substitute/control，写 `mic_truth.json` 与 WAV。
 - 分析：`tools/calib/mic_check.py <calib_dir>`，纯 stdlib，检查路径计数、440Hz 能量占比、control 负样本。
 
@@ -146,7 +150,11 @@ struct htfg_mic_cfg {   /* 32 字节 */
 | 替换 | substitute 5s | `substituted_calls>0`；440Hz 能量占优 |
 | 环境声（可选） | `AMBIENT=1/ambient_gain=200` 与 0 对比 | 开启后背景 RMS 变大；`UPDATE` 热切换不重置位置 |
 | 负样本 | control 3s | 440Hz 不占优 |
-| 循环 | 2s 源 + 5s 录音 | 440Hz 持续、接缝可接受 |
+| 循环（可选 LOOP） | 2s 源 + 5s 录音，带 LOOP | 440Hz 持续、接缝可接受 |
+| 不循环尾段 | 2s 源 + 5s 录音，不带 LOOP | 前 2s 有音源，后 3s 文件声部静音；`silence_frames>0` |
+| 尾段环境声 | 同上 + `AMBIENT=1/ambient_gain=200` | 后 3s 不是数字静音，环境声按增益保留 |
+| 每次回到开头 | 录 5s → `REWIND` → 再录 5s | 第二段开头与源 0 相关；REWIND 后 `srcPosFrames=0` |
+| 无自动归零 | 不调用 REWIND，连续两段 | 第二段接着上一段位置（确认内核没有按 START 自动归零） |
 | 关闭恢复 | disable 后 3s | 回到真实环境声 |
 | Android 集成 | UI_Fetch_KM 真实文件 | 页面 `substituted_calls>0`；开关/增益立即生效；禁用恢复 |
 | 回归 | 拉帧/播放音乐/其他 op | 未启用时音频完全不受影响 |
@@ -159,7 +167,8 @@ struct htfg_mic_cfg {   /* 32 字节 */
 - **格式**：runtime 支持 S16_LE/S24_LE/S32_LE interleaved；其他格式/非 interleaved strict 静音。真机 MTK HAL 实测为 S24_LE（48k stereo），因此必须支持 24-bit 容器。
 - **mmap**：若诊断 `copy_calls==0 && mmap_seen>0`，再实现 hw_ptr/dma_area 兜底（irq 上下文、spinlock/原地转换，复杂度和风险更高）。
 - **不能承诺绝对不可检测**：自定义内核本身已影响 verified boot/Play Integrity；新增符号 `htg_mic_*` 会出现在 kallsyms（普通 App 通常只看到名字、地址被 kptr_restrict 隐藏），与既有 `htfg_*` 同级。没有 kprobe/ftrace/运行时 hook、没有新设备/文件/proc/sysfs/printk。
-- **内容层**：固定文件循环重复、多录音流同源属于内容分析，不在本方案处理范围。
+- **显式重置**：内核不自动判断录音边界；调用方忘记在每次新录音前 `REWIND` 时，第二段会接着上一段位置。这是刻意设计，用来避免超长录音中途输入流重启时重播音源。
+- **内容层**：固定文件重复、多录音同源属于内容分析，不在本方案处理范围。
 
 ## 8. 真机测试记录（2026-12-07）
 

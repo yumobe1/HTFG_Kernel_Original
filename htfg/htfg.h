@@ -341,6 +341,10 @@ struct htfg_screen_info {
  *
  * 环境声：AMBIENT=1 且 ambient_gain>0 时，先读回 vendor 刚写入的真实帧，
  * 按 file_gain/ambient_gain 相加并饱和限幅；默认关闭（0）。
+ *
+ * 源耗尽：带 LOOP 时回绕；不带 LOOP 时文件声部为静音，AMBIENT 开启时尾部
+ * 继续按 ambient_gain 混入真实环境声。每次新录音前由调用方发 REWIND 把
+ * 位置归零（内核不自动判断录音边界）。
  */
 #define HTFG_OP_MIC_CTRL	13	/* 查询/启用/热更新/关闭 */
 #define HTFG_OP_MIC_FEED	14	/* 顺序追加源 PCM 块 */
@@ -351,9 +355,10 @@ struct htfg_screen_info {
 #define HTFG_MIC_F_FLUSH	(1u << 2)	/* 清空已上传 PCM/位置/计数 */
 #define HTFG_MIC_F_AMBIENT	(1u << 3)	/* 1=混入真实环境声；0=纯替换 */
 #define HTFG_MIC_F_UPDATE	(1u << 4)	/* 热更新 flags/gain，不改启用状态/位置 */
+#define HTFG_MIC_F_REWIND	(1u << 5)	/* 只把源位置归零；不改启用状态/配置 */
 #define HTFG_MIC_F_ALL		(HTFG_MIC_F_ENABLE | HTFG_MIC_F_LOOP | \
 				 HTFG_MIC_F_FLUSH | HTFG_MIC_F_AMBIENT | \
-				 HTFG_MIC_F_UPDATE)
+				 HTFG_MIC_F_UPDATE | HTFG_MIC_F_REWIND)
 
 #define HTFG_MIC_CFG_SIZE	32	/* sizeof(struct htfg_mic_cfg) */
 #define HTFG_MIC_STATUS_SIZE	160	/* sizeof(struct htfg_mic_status) */
