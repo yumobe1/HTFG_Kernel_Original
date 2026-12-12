@@ -2,11 +2,13 @@
 
 只带 HTFG 的**无 root** 内核独立构建项目。目标设备：一加 Ace 竞速版（Android 15，GKI 5.10.236，原厂内核 `5.10.236-android12-9-o-g38e2c85bc7af`）。
 
-本项目与旧 `HT_Frame_Grab_Kernel_CC` 的 App/reader/协议 **ABI 完全一致**：`UI_Fetch_KM` / `NEW_AI_JiaoBen` 不需要改代码；变化只在内核侧——去掉 KSU / SUSFS / KPM / BakaSU 管理器 / SUSFS 模块 / root 用户态，只保留 HTFG 的 `READ_MEM` / `FIND_PID` / `GET_VMAS` / `TOUCH_DEV` / `TOUCH_SEND` / `SCREEN_CAPTURE` / `SCREEN_READ` / `SCREEN_FREE` / `CHARGE_CTRL`，以及 2026-12-07 新增的 `MIC_CTRL` / `MIC_FEED` / `MIC_STATUS`（op 13/14/15）。
+本项目与旧 `HT_Frame_Grab_Kernel_CC` 的 App/reader/协议 **ABI 完全一致**：`UI_Fetch_KM` / `NEW_AI_JiaoBen` 不需要改代码；变化只在内核侧——去掉 KSU / SUSFS / KPM / BakaSU 管理器 / SUSFS 模块 / root 用户态，只保留 HTFG 的 `READ_MEM` / `FIND_PID` / `GET_VMAS` / `TOUCH_DEV` / `TOUCH_SEND` / `SCREEN_CAPTURE` / `SCREEN_READ` / `SCREEN_FREE` / `CHARGE_CTRL`、2026-12-07 新增的 `MIC_CTRL` / `MIC_FEED` / `MIC_STATUS`（op 13/14/15），以及 2026-12-13 新增的摄像头诊断 `CAM_CTRL` / `CAM_STATUS`（op 16/18；`CAM_FEED` op 17 预留给阶段 1）。
 
 区域截屏（op 7/8/9）见上级项目的 `docs/第6步_区域截屏.md`；充电控制（op 10）见本仓库 `docs/charge-control.md`（无状态执行器：App 决定策略，内核查询/停止/恢复 MMI 用户开关；停止为“彻底停充”——再切断充电器输入，手机改用电池供电、电量下降；停充期间把充电器类 `power_supply` 的 `ONLINE` 对用户态上报为 0，让系统 UI 与 API 同真正拔线一致）。
 
 麦克风替换（op 13/14/15）见本仓库 `docs/mic-substitute.md`：App 把预录音频解码为单声道 S16 后上传，内核在 ASoC `snd_soc_pcm_component_copy_user()` 返回后按 runtime 样本格式（S16/S24/S32_LE）覆盖 capture 数据；启用期间全局生效，默认纯替换，环境声混音为可选开关（内核默认关闭；UI_Fetch_KM 页面默认开启，增益 200）。源默认不循环，`AMBIENT` 关闭时尾部叠加“每帧共享符号 + 每声道独立幅度”的随机抖动（S16 1..4、S24 256..511、S32 65536..131071）避免全 0 被误判为麦克风无数据，同时避免 mono 下混抵消；纯替换的文件段也叠加每声道独立的 runtime 域 LSB 抖动以消除低位/声道指纹；`AMBIENT` 开启时尾部保持环境声混音（不叠加抖动）；调用方每次新录音前用 `REWIND` 把位置归零（内核不自动判断录音边界）。
+
+摄像头数据替换（op 16/17/18）见本仓库 `docs/camera-substitute.md`：阶段 0 是只读诊断——在 Image 的 `vb2_core_dqbuf()` 中挂钩，识别 mtk-cam（P1）与 imgsys（P2）的 videobuf2 队列，记录 dqbuf 次数、节点 active_fmt、buffer 类型/vaddr 可用性；不写任何相机帧。`CAM_FEED`（op 17）预留给阶段 1 的预览替换。
 
 > 状态：**仓库保持 public 进行云构建**。公开 runner 为 4 vCPU / 16 GiB；full LTO + KASAN 需要这个配置（私有 Free 计划只有 2 vCPU / 7.7 GiB，链接会被打挂，实测 63 分钟后在 `Build Kernel Stock` 被杀）。原厂 `boot.img` 被 `.gitignore` 排除，不随仓库上传。由用户自行构建、刷机、真机验证。
 
@@ -43,7 +45,7 @@ Linux version 5.10.236-android12-9-o-g38e2c85bc7af (build-user@build-host) (... 
 ## 目录
 
 ```
-htfg/                     HTFG 内核源码（htfg.c/h、htg_screen.c/h、htg_mic.c/h、Kconfig、Makefile、patch_sysc.py、patch_snd.py）
+htfg/                     HTFG 内核源码（htfg.c/h、htg_screen.c/h、htg_mic.c/h、htg_cam.c/h、Kconfig、Makefile、patch_sysc.py、patch_snd.py、patch_vb2.py）
 htfg/htfg_apply.sh        注入脚本（复制内核文件、挂 Kconfig/Makefile、patch sys.c/ALSA、fake config、kheaders）
 htfg/htfg_verify.sh       构建后校验（config、banner、符号、kheaders、BTF、Image 字符串）
 .github/workflows/build.yml  独立 clean workflow（OnePlusOSS + HTFG，无 Action-Build）
@@ -78,7 +80,7 @@ stock 路径的 full LTO + KASAN/CFI 对 runner 内存/时间要求高；失败�
 - fake `/proc/config.gz`（`config_data.gz`）与最终 Image 内嵌 IKCONFIG 都与 `baseline/stock.config.gz` 逐字节相同（stock 模式）；
 - kheaders 报告 stock 的 thermal 符号集（无 `CONFIG_MTK_OPLUS_THERMAL`）；
 - `UTS_RELEASE` 精确等于 `5.10.236-android12-9-o-g38e2c85bc7af`；
-- `System.map` 有 `htfg_kernel_entry`、`htg_mic_post_copy`、`htg_mic_note_mmap`、`htg_mic_note_hw`，无 `ksu_`；
+- `System.map` 有 `htfg_kernel_entry`、`htg_mic_post_copy`、`htg_mic_note_mmap`、`htg_mic_note_hw`、`htg_cam_on_dqbuf`，无 `ksu_`；
 - `Image` 中有完整原厂 banner/编译器串/构建时间，且无 `runner@`、无 KSU/SUSFS/KPM/BakaSU；
 - `/sys/kernel/kheaders.tar.xz` 的成员名/内容不含 HTFG；
 - BTF 关闭。

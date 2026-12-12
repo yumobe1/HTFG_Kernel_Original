@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * HTFG —— 内核侧通道 ABI 定义（协议 v2：ping + 读内存三原语 + 触摸 +
- *           区域截屏 + 充电控制 + 麦克风替换）
+ *           区域截屏 + 充电控制 + 麦克风替换 + 摄像头诊断）
  *
  * 放置位置：内核树的 include/linux/htfg.h
  *
@@ -418,13 +418,101 @@ struct htfg_mic_status {
 	uint32_t reserved[5];		/* 140..159；总 160，无隐式 padding */
 };
 
+/*
+ * ------------------------------------------------------------------ CAM
+ * 摄像头数据替换（op 16/17/18）——阶段 0 诊断 PoC。
+ *
+ * 数据面钩子：Image 内 videobuf2-core.c 的 vb2_core_dqbuf() 在
+ * __vb2_dqbuf() 之后调用 htg_cam_on_dqbuf()。这台机器的相机走标准
+ * mtk-cam（P1）/ imgsys（P2）V4L2 + videobuf2 路径，HAL 每次
+ * VIDIOC_DQBUF 都会经过该点：此时 ISP DMA 已完成、buf_finish/cache
+ * 同步已完成、用户态尚未读取 buffer，可以拿到 vb2 buffer 的 vaddr 与
+ * 节点 active_fmt。
+ *
+ * 阶段 0 只做诊断：识别 mtk-cam 队列（mem_ops ==
+ * mtk_cam_dma_contig_memops）与 imgsys 队列（ops ==
+ * mtk_imgsys_vb2_video_ops），记录 dqbuf 次数、buffer 类型/大小、
+ * active_fmt 的像素格式/宽高/stride、vaddr 是否可读、采样前 64 字节
+ * 是否全零；不写任何相机帧。
+ *
+ * 全局生效（与麦克风一致）：诊断开启或后续启用替换期间，所有经过该
+ * vb2 交付路径的相机流都会受影响；内核无法区分是哪个 App 打开相机。
+ *
+ * CAM_CTRL（op 16）：buf = struct htfg_cam_cfg、len >= 8；
+ *   flags 支持 RESET / DIAG_ON / DIAG_OFF，出 count=当前是否诊断开启。
+ * CAM_FEED（op 17）：阶段 0 未实现，返回 -EINVAL；预留给阶段 1 帧上传。
+ * CAM_STATUS（op 18）：buf = struct htfg_cam_status、
+ *   len >= HTFG_CAM_STATUS_SIZE；出 count=HTFG_CAM_STATUS_SIZE。
+ */
+#define HTFG_OP_CAM_CTRL	16	/* 查询/重置/开关诊断采样 */
+#define HTFG_OP_CAM_FEED	17	/* 预留：阶段 1 上传替换帧 */
+#define HTFG_OP_CAM_STATUS	18	/* 读诊断状态 */
+
+#define HTFG_CAM_F_RESET	(1u << 0)	/* 清零计数与队列表 */
+#define HTFG_CAM_F_DIAG_ON	(1u << 1)	/* 打开诊断采样（含 vaddr 探测） */
+#define HTFG_CAM_F_DIAG_OFF	(1u << 2)	/* 关闭诊断采样 */
+#define HTFG_CAM_F_ALL		(HTFG_CAM_F_RESET | HTFG_CAM_F_DIAG_ON | \
+				 HTFG_CAM_F_DIAG_OFF)
+
+#define HTFG_CAM_CFG_SIZE	8	/* sizeof(struct htfg_cam_cfg) */
+#define HTFG_CAM_MAX_QUEUES	8
+#define HTFG_CAM_QSTAT_SIZE	96	/* sizeof(struct htfg_cam_qstat) */
+#define HTFG_CAM_NAME_LEN	16
+#define HTFG_CAM_STATUS_SIZE	(64 + HTFG_CAM_MAX_QUEUES * HTFG_CAM_QSTAT_SIZE)
+
+struct htfg_cam_cfg {
+	uint32_t size;		/* 入：HTFG_CAM_CFG_SIZE（ABI 自检） */
+	uint32_t flags;		/* 入：HTFG_CAM_F_* */
+};
+
+struct htfg_cam_qstat {
+	uint32_t used;		/* 0  槽位已使用 */
+	uint32_t dqbuf_calls;	/* 4  该队列 dqbuf 次数 */
+	uint32_t vaddr_ok;	/* 8  vaddr 可取且可读次数 */
+	uint32_t vaddr_fail;	/* 12 vaddr 取/读失败次数 */
+	uint32_t zero_seen;	/* 16 采样前 64 字节全零次数 */
+	uint32_t type;		/* 20 vb->type */
+	uint32_t memory;	/* 24 vb->memory */
+	uint32_t num_planes;	/* 28 vb->num_planes */
+	uint32_t pxfmt;		/* 32 active_fmt pixelformat/dataformat */
+	uint32_t width;		/* 36 active_fmt 宽 */
+	uint32_t height;	/* 40 active_fmt 高 */
+	uint32_t bpl;		/* 44 plane_fmt[0].bytesperline */
+	uint32_t sizeimage;	/* 48 plane_fmt[0].sizeimage / meta.buffersize */
+	uint32_t plane0_len;	/* 52 vb->planes[0].length */
+	uint32_t last_us;	/* 56 最近一次该队列 hook 耗时（微秒） */
+	uint32_t pipe_id;	/* 60 mtk-cam uid.pipe_id；P2 为 0 */
+	char     name[HTFG_CAM_NAME_LEN];	/* 64..79 节点 desc.name */
+	uint32_t reserved[4];	/* 80..95 */
+};
+
+struct htfg_cam_status {
+	uint32_t size;		/* 0  = HTFG_CAM_STATUS_SIZE */
+	uint32_t version;	/* 4  当前 1 */
+	uint32_t flags;		/* 8  当前 HTFG_CAM_F_DIAG_ON 等 */
+	uint32_t q_count;	/* 12 已使用队列槽位数 */
+	uint32_t total_dqbuf;	/* 16 所有 vb2 dqbuf 次数（诊断期间） */
+	uint32_t cam_dqbuf;	/* 20 识别为相机队列的 dqbuf 次数 */
+	uint32_t ident_p1;	/* 24 识别到的 P1 队列数（槽位新建次数） */
+	uint32_t ident_p2;	/* 28 识别到的 P2 队列数 */
+	uint32_t sym_p1;	/* 32 mtk_cam_dma_contig_memops 已解析 */
+	uint32_t sym_p2;	/* 36 mtk_imgsys_vb2_video_ops 已解析 */
+	uint32_t last_us;	/* 40 最近一次 hook 总耗时（微秒） */
+	uint32_t atomic_skip;	/* 44 原子上下文跳过的 dqbuf 次数 */
+	uint32_t gen;		/* 48 RESET 代次 */
+	uint32_t reserved[3];	/* 52..63 */
+	struct htfg_cam_qstat q[HTFG_CAM_MAX_QUEUES];	/* 64..831 */
+};
+
 #ifdef __KERNEL__
 struct snd_pcm_substream;
+struct vb2_buffer;
 
 void htg_mic_post_copy(struct snd_pcm_substream *substream, void __user *buf,
 		       unsigned long bytes);
 void htg_mic_note_mmap(struct snd_pcm_substream *substream);
 void htg_mic_note_hw(struct snd_pcm_substream *substream);
+void htg_cam_on_dqbuf(struct vb2_buffer *vb);
 
 long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
 		unsigned long arg4, unsigned long arg5);

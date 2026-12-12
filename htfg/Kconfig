@@ -6,6 +6,7 @@ config HTFG
 	bool "HTFG kernel-side channel"
 	depends on INPUT && DRM=y && KALLSYMS_ALL && OF && POWER_SUPPLY
 	depends on SND_PCM=y && SND_SOC=y
+	depends on VIDEOBUF2_CORE=y
 	select CRYPTO_SHA256
 	default n
 	help
@@ -54,6 +55,14 @@ config HTFG
 	  the ASoC vendor copy_user has written it.  Requires SND_PCM=y and
 	  SND_SOC=y; the source is resampled to the runtime rate and the
 	  feature is global to all capture streams while enabled.
+
+	  CAM_CTRL / CAM_STATUS (op 16/18) add a read-only diagnostic hook in
+	  vb2_core_dqbuf(): mtk-cam (P1) and imgsys (P2) camera queues are
+	  identified by their vb2 mem_ops/ops and their dqbuf counters,
+	  active_fmt and buffer vaddr are sampled.  CAM_FEED (op 17) is
+	  reserved for the follow-up preview-substitution phase.  Requires
+	  VIDEOBUF2_CORE=y (the videobuf2 core must be built into the same
+	  Image so the hook links without module dependencies).
 
 	  If unsure, say N.
 

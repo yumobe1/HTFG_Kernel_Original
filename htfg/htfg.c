@@ -129,6 +129,7 @@
 
 #include "htg_screen.h"
 #include "htg_mic.h"
+#include "htg_cam.h"
 
 /* ABI 布局双端校验（用户态侧 htfgctl.c 里有相同断言） */
 static_assert(sizeof(struct htfg_op) == HTFG_OP_SIZE, "htfg_op size");
@@ -2805,6 +2806,15 @@ noinline long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
 			break;
 		case HTFG_OP_MIC_STATUS:
 			htg_mic_op_status(&kop);
+			break;
+		case HTFG_OP_CAM_CTRL:
+			htg_cam_op_ctrl(&kop);
+			break;
+		case HTFG_OP_CAM_FEED:
+			htg_cam_op_feed(&kop);
+			break;
+		case HTFG_OP_CAM_STATUS:
+			htg_cam_op_status(&kop);
 			break;
 		default:
 			kop.out = (uint32_t)-EINVAL;

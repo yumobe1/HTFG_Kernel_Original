@@ -1,0 +1,210 @@
+# 摄像头数据替换（op 16/17/18）
+
+> 2026-12-13 新增。目标：当目标 App 调用摄像头时，它拿到的画面数据被替换为指定数据源；数据源后续由 Android 端传入（可来自网络），开发阶段先用一段视频作为测试源。
+>
+> **当前为阶段 0（只读诊断 PoC）**：在 Image 的 `vb2_core_dqbuf()` 中挂钩，识别 mtk-cam（P1）与 imgsys（P2）的 videobuf2 队列并记录诊断信息，**不写任何相机帧**。阶段 1（仅预览替换）在阶段 0 判据全部通过后实施。
+
+## 1. 数据路径与钩子点
+
+摄像头与麦克风不同：ALSA 有通用的 `copy_user` 桥，而相机帧由 ISP DMA 直接写入 HAL 提供的 dma-buf，没有 copy_user 桥。本机相机使用标准 V4L2 + videobuf2 路径（`mtk-cam-isp.ko` / `mtk-cam-plat-mt6895.ko` / imgsys），且 **vb2 core 编在 Image 内**（`CONFIG_VIDEOBUF2_CORE=y`），因此可以在 videobuf2 交付 buffer 的公共路径上挂钩：
+
+```
+相机 HAL / CameraService
+  → V4L2 VIDIOC_DQBUF（video 节点：mtk-cam P1 或 imgsys P2）
+  → videobuf2-core.c: vb2_core_dqbuf()
+      → call_void_vb_qop(vb, buf_finish, vb)   （mtk-cam 在此做 cache sync for CPU）
+      → fill_user_buffer
+      → __vb2_dqbuf(vb)                         （buffer 回到 DEQUEUED）
+      → htg_cam_on_dqbuf(vb)                    ← 本项目钩子（patch_vb2.py 注入）
+  → 返回用户态；HAL 直接读 dma-buf 映射
+```
+
+钩子位于 `__vb2_dqbuf(vb)` 之后，此时：
+
+- ISP DMA 已完成；
+- `buf_finish` 的 cache 同步（`mtk_cam_vb2_buf_finish` 设置 `need_cache_sync_on_finish`）已执行；
+- 用户态尚未拿到 buffer。
+
+即“HAL 取帧前、帧已完整”的时点，阶段 1 的覆盖写就计划放在同一位置。
+
+识别方式（阶段 0 实测校准）：
+
+- **P1（mtk-cam）**：`q->mem_ops == mtk_cam_dma_contig_memops`（模块导出符号）。队列内嵌在 `struct mtk_cam_video_device` 中，可 `container_of(q, struct mtk_cam_video_device, vb2_q)` 读 `desc.name`、`uid.pipe_id`、`active_fmt`；
+- **P2（imgsys）**：`q->ops == mtk_imgsys_vb2_video_ops`（模块内 static 符号）。阶段 0 只计数（格式在 P2 自己的 `vdev_fmt`，不进首期范围）；
+- 两个模块符号用 `kallsyms_lookup_name()` 懒解析。5.10 的实现会继续查模块符号（`kernel/kallsyms.c` 末尾 `module_kallsyms_lookup_name`），因此 Image 内建代码能找到它们；
+- buffer 像素地址：`vb2_plane_vaddr(vb, plane)` → `mem_ops->vaddr` → `dma_buf_vmap`（P1）。
+
+## 2. ABI
+
+### op 16 `HTFG_OP_CAM_CTRL`
+
+```c
+#define HTFG_CAM_F_RESET    (1u << 0)   /* 清零计数与队列表（gen++） */
+#define HTFG_CAM_F_DIAG_ON  (1u << 1)   /* 打开诊断采样（含 vaddr 探测） */
+#define HTFG_CAM_F_DIAG_OFF (1u << 2)   /* 关闭诊断采样 */
+
+struct htfg_cam_cfg {   /* 8 字节 */
+	uint32_t size;   /* 必须等于 8 */
+	uint32_t flags;  /* HTFG_CAM_F_* */
+};
+```
+
+- `buf` 指向 8 字节 cfg，`len >= 8`；`size != 8` 或未知 flag 位返回 `-EINVAL`；
+- `DIAG_ON` 与 `DIAG_OFF` 不能同时置位（`-EINVAL`）；
+- `RESET` 清空计数与队列槽位并 `gen++`，但**保留已解析的模块符号**（相机模块没有重载）；
+- `DIAG_ON` 会强制重新解析一次模块符号（绕过 1 秒节流）；
+- 出 `count` = 当前诊断是否开启（1/0）；不带任何 flag 时等价于查询。
+
+### op 17 `HTFG_OP_CAM_FEED`
+
+阶段 0 **未实现，固定返回 `-EINVAL`**；预留给阶段 1 的帧上传（帧头 + NV12 数据）。
+
+### op 18 `HTFG_OP_CAM_STATUS`
+
+`buf` 指向 832 字节（`HTFG_CAM_STATUS_SIZE = 64 + 8 × 96`），`len >= 832`；出 `count = 832`。
+
+头部（64 字节）：
+
+| 偏移 | 字段 | 含义 |
+|---|---|---|
+| 0 | `size` | 832 |
+| 4 | `version` | 当前 1 |
+| 8 | `flags` | 当前 `HTFG_CAM_F_DIAG_ON` / 0 |
+| 12 | `q_count` | 已使用的队列槽位数（≤ 8） |
+| 16 | `total_dqbuf` | 诊断开启期间**所有** vb2 dqbuf 次数（含非相机） |
+| 20 | `cam_dqbuf` | 识别为相机队列（P1/P2）的 dqbuf 次数 |
+| 24 | `ident_p1` | 新建的 P1 队列槽位数 |
+| 28 | `ident_p2` | 新建的 P2 队列槽位数 |
+| 32 | `sym_p1` | `mtk_cam_dma_contig_memops` 已解析 |
+| 36 | `sym_p2` | `mtk_imgsys_vb2_video_ops` 已解析 |
+| 40 | `last_us` | 最近一次钩子总耗时（微秒） |
+| 44 | `atomic_skip` | 原子/中断上下文跳过次数（正常应为 0） |
+| 48 | `gen` | RESET 代次 |
+| 52..63 | `reserved[3]` | 保留 |
+
+每队列项（96 字节，共 8 项，从偏移 64 开始）：
+
+| 偏移 | 字段 | 含义 |
+|---|---|---|
+| 0 | `used` | 槽位已使用 |
+| 4 | `dqbuf_calls` | 该队列 dqbuf 次数 |
+| 8 | `vaddr_ok` | `vaddr` 可取且前 64 字节可读的次数（每个 plane 计一次） |
+| 12 | `vaddr_fail` | `vaddr` 取/读失败次数 |
+| 16 | `zero_seen` | 采样到的 plane 前 64 字节全零次数 |
+| 20 | `type` | `vb->type`（V4L2 buf type） |
+| 24 | `memory` | `vb->memory`（V4L2 memory） |
+| 28 | `num_planes` | `vb->num_planes` |
+| 32 | `pxfmt` | P1 `active_fmt` 的 pixelformat/dataformat；P2 为 0 |
+| 36 | `width` | P1 active_fmt 宽；P2 为 0 |
+| 40 | `height` | P1 active_fmt 高；P2 为 0 |
+| 44 | `bpl` | P1 `plane_fmt[0].bytesperline` |
+| 48 | `sizeimage` | P1 `plane_fmt[0].sizeimage` / meta `buffersize` |
+| 52 | `plane0_len` | `vb->planes[0].length`（HAL 分配的实际 buffer 长度） |
+| 56 | `last_us` | 该队列最近一次钩子耗时（微秒） |
+| 60 | `pipe_id` | P1 `uid.pipe_id`；P2 为 0 |
+| 64..79 | `name[16]` | P1 节点 `desc.name`（截断，含 NUL）；P2 固定 `p2-imgsys` |
+| 80..95 | `reserved[4]` | 保留 |
+
+字段判读提示：
+
+- `type`：9 = `VIDEO_CAPTURE_MPLANE`、10 = `VIDEO_OUTPUT_MPLANE`、13 = `META_CAPTURE`、14 = `META_OUTPUT`（1/2 为单平面 CAPTURE/OUTPUT）；
+- `memory`：1 = MMAP、2 = USERPTR、4 = DMABUF（相机 HAL 预期为 4）；
+- `pxfmt` 是 little-endian fourcc：例如 NV12 = `0x3231564E`、NV21 = `0x3132564E`；meta 节点为 dataformat；
+- 队列按 `q` 指针归并，最多记录 8 个；第 9 个起的相机队列只计入 `total_dqbuf`，不建槽位。
+
+## 3. 内核实现要点
+
+- `drivers/htfg/htg_cam.c`：
+  - 按 pinned 源码镜像 `struct mtk_cam_video_device` 的布局（`uid` / `desc` / `enabled` / `vb2_q` / `vdev` / `pad` / `active_fmt`，只复制到 `active_fmt`；其余成员不影响前面成员的偏移）。`struct vb2_queue`、`struct video_device`、`struct media_pad`、`struct v4l2_format` 直接用内核真实类型，因此容器偏移与模块一致；
+  - 模块内存里的 `desc.name` 指针与字符串用 `copy_from_kernel_nofault` 读（容错，不因坏指针 oops）；
+  - `active_fmt` 按 `type` 分派读 `pix_mp` / `pix` / `meta`；
+  - 全局 `mutex` 保护计数与槽位；`vb2_plane_vaddr` 首次可能 `dma_buf_vmap` 睡眠，钩子运行在 dqbuf 进程上下文（若在中断/原子上下文则 `atomic_skip++` 并直接返回）；
+  - vaddr 采样只在该队列前 5 次 dqbuf 以及每 30 次一次执行，且每个 buffer 最多看 2 个 plane、每 plane 只读前 64 字节，`memchr_inv` 判断全零，开销可忽略；
+  - 诊断关闭时钩子只有两次分支判断（`vb` 判空 + `READ_ONCE(htg_cam_diag_on)`）；
+  - `RESET` 清计数但保留符号解析结果；`gen` 用于确认读取的状态属于哪一次 RESET；
+  - 零 printk、零新设备/文件/proc/sysfs/线程，阶段 0 不分配任何帧缓冲。
+- 全局生效（与麦克风一致）：诊断开启期间系统内所有经过 vb2 dqbuf 的队列都会被计数，相机队列会被采样；内核无法区分是哪个 App 打开相机。正式使用时靠 enable/disable 窗口 + 超时控制。
+
+## 4. 构建与注入
+
+1. `htfg/htfg_apply.sh` 把 `htg_cam.c/h` 复制到 `drivers/htfg/`，并在 `patch_snd.py` 之后执行 `patch_vb2.py`；
+2. `patch_vb2.py` 对 `drivers/media/common/videobuf2/videobuf2-core.c`：
+   - 插入 `#include <linux/htfg.h>`；
+   - 在 `vb2_core_dqbuf()` 中唯一的 `__vb2_dqbuf(vb);` 之后插入：
+
+     ```c
+     #if IS_ENABLED(CONFIG_HTFG) && IS_BUILTIN(CONFIG_VIDEOBUF2_CORE)
+     	htg_cam_on_dqbuf(vb);
+     #endif
+     ```
+
+   - 幂等、all-or-nothing，锚点失配直接让 CI 红（绝不产出未打补丁的内核）；
+3. 自检（`htfg_apply.sh` 末尾）：`htg_cam.c/h` 存在；`videobuf2-core.c` 中 `htg_cam_on_dqbuf` 与 `#include <linux/htfg.h>` 各恰好 1 次（include 循环覆盖 4 个补丁文件）；
+4. `htfg_verify.sh`：要求 `CONFIG_VIDEOBUF2_CORE=y`；`System.map`/`vmlinux` 有 `htg_cam_on_dqbuf`；`drivers/htfg/htg_cam.o` 存在；
+5. `Kconfig`：`depends on VIDEOBUF2_CORE=y`（vb2 core 必须与 HTFG 编进同一个 Image，钩子才能直接链接；编成模块时 `IS_BUILTIN` 为假，钩子被编译掉）。
+
+## 5. Android 诊断页（MyApplication，一次性测试工程）
+
+`com.baidu.myapplicationtest.CameraDiagActivity`（exported=true，仅供 adb 直达）：
+
+- 纯 Java，`Os.mmap` + `Os.prctl`（magic `0x48544647`，ABI tag `0x48544632`），映射三个文件：`files/cam_diag/t_op.bin`(40)、`t_cfg.bin`(8)、`t_status.bin`(832)；
+- 页面自己用 Camera2 打开前后摄，`ImageReader`（`YUV_420_888`，优先 1920×1080，否则 ≤1080p 最大尺寸）作为输出，`TEMPLATE_PREVIEW` + `setRepeatingRequest`，默认持续 8 秒后自动关闭；
+- 按钮：后摄 8s / 前摄 8s / 重置并开启诊断 / 关闭诊断 / 读取状态并保存；
+- 自动模式：`adb shell am start -S -n com.baidu.myapplicationtest/.CameraDiagActivity --ez auto true --es camera back|front|both --ei seconds 8`（`both` = 后摄跑完自动跑前摄，然后保存）；
+- 每次启动相机前发 `CAM_CTRL RESET|DIAG_ON`，结束后读 `CAM_STATUS`，写 `getExternalFilesDir(null)/calib/cam_diag_yyyyMMdd_HHmmss.json`；logcat 标签 `CamDiag`；
+- JSON 内容 = 头部字段 + `queues[]`（name/pipe_id/dqbuf/vaddr_ok/vaddr_fail/zero_seen/type/memory/num_planes/pxfmt/width/height/bpl/sizeimage/plane0_len/last_us）；
+- 通道级 `-EINVAL` 冷验签按惯例短重试 10×5ms；页面不涉及 root。
+
+## 6. 真机验证（阶段 0）
+
+1. 云构建 clean Image（注入 `htg_cam` + vb2 补丁）并刷入；
+2. 构建安装 MyApplication，首次打开诊断页时授予相机权限；
+3. 后摄 8s、前摄 8s，各保存一份 JSON；
+4. **全流诊断模式**：点「重置并开启诊断」→ 退出诊断页 → 用系统相机/目标 App 依次做**预览、录像、拍照** → 回到诊断页点「读取状态并保存」。用于记录所有出现的 P1/P2 队列，判断“仅预览”是否覆盖目标场景。
+
+判据：
+
+- `cam_dqbuf > 0`，且 `ident_p1 > 0`（至少识别到 1 个 P1 队列）；
+- 队列 `name` 可读（如 `mtk-cam` 节点名）、`width/height` 与 HAL 请求的预览尺寸一致（1080p 时约 1920×1080，可能因 HAL 内部选型略有出入）、`pxfmt` 为预期格式（NV12/NV21/厂商格式）、`plane0_len` 与 `sizeimage` 同量级；
+- `vaddr_ok > 0`、`vaddr_fail == 0`（或极少）；
+- `zero_seen` 占 `vaddr_ok` 比例低——**必须在明亮场景下判断**（前 64 字节是左上角 Y 面，镜头遮挡/全黑场景会天然全零）；
+- `last_us` 首次采样可能因 `dma_buf_vmap` 偏高，后续应远小于一帧间隔（1080p30 约 33ms）；
+- 前后摄出现不同的 `pipe_id`/队列（前后摄各有一套 P1 队列）；
+- `atomic_skip == 0`；
+- 全流诊断能列出预览、录像、拍照分别使用的队列；若目标场景使用 preview 以外的流，阶段 1 前需决定是否扩大覆盖；
+- 失败（`cam_dqbuf == 0`、识别失败、vaddr 全失败、`name` 乱码或 `pipe_id` 异常）则停下重新评估，不进入阶段 1。
+
+## 7. 判读与失败处置
+
+| 现象 | 可能原因 | 处置 |
+|---|---|---|
+| `sym_p1=0` 且 `cam_dqbuf=0` | 模块未加载 / 符号名不符 / `kallsyms_lookup_name` 查不到模块符号 | 先开相机再读；确认 `mtk-cam-isp.ko` 等已加载；核对符号名 |
+| `sym_p1=1` 但 `cam_dqbuf=0` | 目标流没过 `vb2_core_dqbuf`，或 `mem_ops` 不匹配 | 看 `total_dqbuf` 是否增长；检查是否走别的驱动/路径 |
+| `name` 乱码、`pipe_id` 异常 | `struct mtk_cam_video_device` 布局与镜像不一致 | 按真机源码重新勘定偏移（阶段 1 前必须解决） |
+| `vaddr_ok=0`、`vaddr_fail>0` | 该上下文 `dma_buf_vmap` 不可用 / plane 无 `mem_priv` | 阶段 1 改用 `mem_ops->attach_dmabuf` 或按 dma-buf fd 取映射 |
+| `zero_seen` 偏高 | 场景全黑/镜头遮挡；或读到未填充 plane | 换明亮场景重测；区分 plane 类型 |
+| `last_us` 首次很大 | 首次 `dma_buf_vmap` 开销 | 看后续采样是否回落 |
+| `ident_p2>0` 但无 P1 槽位 | 目标流只出现在 imgsys（P2） | 阶段 1 需覆盖 P2，或确认目标场景实际用 P1 预览 |
+
+## 8. 阶段 1（PoC 通过后）：仅预览替换
+
+首期范围（2026-12-12 已确认）：**仅预览流、1080p 上限、前后摄共用一个数据源**。
+
+- ABI：`CAM_CTRL` 增加 ENABLE/LOOP/timeout/源宽高格式；`CAM_FEED`（op 17）上传帧头 + NV12 数据，最多 4 帧 ring（1080p 约 3MB/帧，共约 12MB）；
+- 内核：dqbuf 时识别 P1 capture 图像队列，`active_fmt` 为 NV12/NV21 且目标 ≤1080p 时取最新完整帧，按 `bytesperline` 逐行写入 vaddr；RAW/UFBC/meta/输出节点跳过并计数；写失败只计错误、不影响 dqbuf 原流程；
+- 客户端（UI_Fetch_KM）：`HT_CamSubstitute`（prctl/mmap）、`VideoFrameFeeder`（MediaCodec 循环解码视频 → ImageReader `YUV_420_888` → NV12 → `CAM_FEED`）、`CameraSubstituteActivity`（选视频/开关/状态）；
+- 验证矩阵：预览画面为视频内容；前后摄共用源；关闭恢复真实画面；开关热切换；≤1080p30 性能；回归拉帧/触摸/麦克风；dmesg/proc 无新增痕迹。
+
+## 9. 边界与风险
+
+- **全局生效**：诊断/替换期间系统内所有走该 vb2 路径的相机流都受影响；内核无法区分 App。阶段 1 必须用 enable/disable + timeout 窗口，并考虑内核时间窗（2026-12-30）到期后控制面返回 `-EINVAL`、无法再关闭的问题。
+- **仅预览首期**：录像/拍照可能走其他队列、更高分辨率或 P2（imgsys）链路，是否覆盖由全流诊断结果决定。
+- **secure camera / TEE**（人脸解锁、部分金融验证）不经过普通 vb2 buffer，无法替换。
+- **格式**：阶段 1 首期只处理非压缩 NV12/NV21；RAW/UFBC/10-bit 跳过。
+- **内容层**：替换帧与真实 AE/AF、3A 元数据不一致；相机指示灯不受本方案控制；固定视频循环属于内容分析，内核不处理。
+- **检测面**：与既有方案同级——新增 `htg_cam_*` 符号会出现在 kallsyms（本 ROM 普通 App/shell 读不了）；没有 kprobe/ftrace/运行时 hook、没有新设备/文件/proc/sysfs/printk；自定义内核本身对 verified boot/Play Integrity 的影响是已知残余。
+- **布局依赖**：P1 节点布局按 pinned 公开源码镜像，若真机 vendor 模块源码有差异，用诊断 JSON 的 `name/pipe_id/active_fmt` 交叉验证；不一致时按真机重新勘定。
+
+## 10. 真机测试记录
+
+- 2026-12-13：阶段 0 首版代码完成（`htfg.h` CAM ABI、`htg_cam.c/h`、`patch_vb2.py`、dispatch/Kconfig/Makefile/apply/verify、`CameraDiagActivity`）。未编译、未刷机，等待用户构建与真机诊断；判据见 §6，结果回填本节。

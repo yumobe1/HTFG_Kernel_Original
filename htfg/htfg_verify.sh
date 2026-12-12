@@ -129,6 +129,7 @@ need_y MODVERSIONS
 need_y STACKPROTECTOR_STRONG
 need_y SND_PCM
 need_y SND_SOC
+need_y VIDEOBUF2_CORE
 
 if [ "$ALLOW_TOOL_UID" = "1" ]; then
     need_y HTFG_ALLOW_TOOL_UID
@@ -408,6 +409,8 @@ if [ -n "$SMAP" ] && [ -f "$SMAP" ]; then
         die "System.map has no htg_mic_note_mmap"
     grep -qE '[[:space:]]htg_mic_note_hw(\.|$)' "$SMAP" || \
         die "System.map has no htg_mic_note_hw"
+    grep -qE '[[:space:]]htg_cam_on_dqbuf(\.|$)' "$SMAP" || \
+        die "System.map has no htg_cam_on_dqbuf"
     if grep -q 'ksu_' "$SMAP"; then
         die "System.map still contains ksu_ symbols"
     fi
@@ -423,6 +426,8 @@ elif [ -n "$VMLINUX" ] && [ -f "$VMLINUX" ]; then
         die "vmlinux has no htg_mic_note_mmap"
     nm "$VMLINUX" 2>/dev/null | grep -qE '[[:space:]]htg_mic_note_hw$' || \
         die "vmlinux has no htg_mic_note_hw"
+    nm "$VMLINUX" 2>/dev/null | grep -qE '[[:space:]]htg_cam_on_dqbuf$' || \
+        die "vmlinux has no htg_cam_on_dqbuf"
     if nm "$VMLINUX" 2>/dev/null | grep -q 'ksu_'; then
         die "vmlinux still contains ksu_ symbols"
     fi
@@ -441,6 +446,9 @@ if [ -n "$OBJ" ] && [ -f "$OBJ" ]; then
     M_OBJ="$(dirname "$OBJ")/htg_mic.o"
     [ -f "$M_OBJ" ] || die "drivers/htfg/htg_mic.o missing"
     echo "OK: drivers/htfg/htg_mic.o exists"
+    C_OBJ="$(dirname "$OBJ")/htg_cam.o"
+    [ -f "$C_OBJ" ] || die "drivers/htfg/htg_cam.o missing"
+    echo "OK: drivers/htfg/htg_cam.o exists"
 fi
 
 if [ -n "$MB" ] && [ -f "$MB" ]; then
