@@ -429,9 +429,10 @@ struct htfg_mic_status {
  * 同步已完成、用户态尚未读取 buffer，可以拿到 vb2 buffer 的 vaddr 与
  * 节点 active_fmt。
  *
- * 阶段 0 只做诊断：识别 mtk-cam 队列（mem_ops ==
- * mtk_cam_dma_contig_memops）与 imgsys 队列（ops ==
- * mtk_imgsys_vb2_video_ops），记录 dqbuf 次数、buffer 类型/大小、
+ * 阶段 0 只做诊断：识别 mtk-cam 队列（ops == mtk_cam_vb2_ops 或
+ * mem_ops == mtk_cam_dma_contig_memops）与 imgsys 队列（ops ==
+ * mtk_imgsys_vb2_video_ops），并记录**所有**经过 vb2 dqbuf 的队列
+ * （未识别队列记录 q->ops 符号名），记录 dqbuf 次数、buffer 类型/大小、
  * active_fmt 的像素格式/宽高/stride、vaddr 是否可读、采样前 64 字节
  * 是否全零；不写任何相机帧。
  *
@@ -455,10 +456,15 @@ struct htfg_mic_status {
 				 HTFG_CAM_F_DIAG_OFF)
 
 #define HTFG_CAM_CFG_SIZE	8	/* sizeof(struct htfg_cam_cfg) */
-#define HTFG_CAM_MAX_QUEUES	8
+#define HTFG_CAM_MAX_QUEUES	32
 #define HTFG_CAM_QSTAT_SIZE	96	/* sizeof(struct htfg_cam_qstat) */
 #define HTFG_CAM_NAME_LEN	16
 #define HTFG_CAM_STATUS_SIZE	(64 + HTFG_CAM_MAX_QUEUES * HTFG_CAM_QSTAT_SIZE)
+
+/* qstat.kind */
+#define HTFG_CAM_KIND_UNKNOWN	0	/* 未识别：记录 q->ops/mem_ops 符号名 */
+#define HTFG_CAM_KIND_P1	1	/* mtk-cam（raw/mraw/yuv 节点） */
+#define HTFG_CAM_KIND_P2	2	/* imgsys */
 
 struct htfg_cam_cfg {
 	uint32_t size;		/* 入：HTFG_CAM_CFG_SIZE（ABI 自检） */
@@ -481,18 +487,23 @@ struct htfg_cam_qstat {
 	uint32_t sizeimage;	/* 48 plane_fmt[0].sizeimage / meta.buffersize */
 	uint32_t plane0_len;	/* 52 vb->planes[0].length */
 	uint32_t last_us;	/* 56 最近一次该队列 hook 耗时（微秒） */
-	uint32_t pipe_id;	/* 60 mtk-cam uid.pipe_id；P2 为 0 */
-	char     name[HTFG_CAM_NAME_LEN];	/* 64..79 节点 desc.name */
-	uint32_t reserved[4];	/* 80..95 */
+	uint32_t pipe_id;	/* 60 mtk-cam uid.pipe_id；P2/未知为 0 */
+	char     name[HTFG_CAM_NAME_LEN];	/* 64..79 P1 节点 desc.name；
+						 * P2 固定 "p2-imgsys"；
+						 * 未识别队列为 q->ops 符号名 */
+	uint32_t kind;		/* 80 HTFG_CAM_KIND_* */
+	uint32_t node_id;	/* 84 P1 uid.id；其他 0 */
+	uint32_t qops_p1;	/* 88 q->ops == mtk_cam_vb2_ops */
+	uint32_t qmem_p1;	/* 92 q->mem_ops == mtk_cam_dma_contig_memops */
 };
 
 struct htfg_cam_status {
 	uint32_t size;		/* 0  = HTFG_CAM_STATUS_SIZE */
-	uint32_t version;	/* 4  当前 1 */
+	uint32_t version;	/* 4  当前 2 */
 	uint32_t flags;		/* 8  当前 HTFG_CAM_F_DIAG_ON 等 */
 	uint32_t q_count;	/* 12 已使用队列槽位数 */
 	uint32_t total_dqbuf;	/* 16 所有 vb2 dqbuf 次数（诊断期间） */
-	uint32_t cam_dqbuf;	/* 20 识别为相机队列的 dqbuf 次数 */
+	uint32_t cam_dqbuf;	/* 20 已记录队列（P1/P2/未识别）的 dqbuf 次数 */
 	uint32_t ident_p1;	/* 24 识别到的 P1 队列数（槽位新建次数） */
 	uint32_t ident_p2;	/* 28 识别到的 P2 队列数 */
 	uint32_t sym_p1;	/* 32 mtk_cam_dma_contig_memops 已解析 */
@@ -500,8 +511,10 @@ struct htfg_cam_status {
 	uint32_t last_us;	/* 40 最近一次 hook 总耗时（微秒） */
 	uint32_t atomic_skip;	/* 44 原子上下文跳过的 dqbuf 次数 */
 	uint32_t gen;		/* 48 RESET 代次 */
-	uint32_t reserved[3];	/* 52..63 */
-	struct htfg_cam_qstat q[HTFG_CAM_MAX_QUEUES];	/* 64..831 */
+	uint32_t slot_overflow;	/* 52 槽位满后未记录的 dqbuf 次数 */
+	uint32_t unk_dqbuf;	/* 56 未识别队列的 dqbuf 次数 */
+	uint32_t sym_p1_ops;	/* 60 mtk_cam_vb2_ops 已解析 */
+	struct htfg_cam_qstat q[HTFG_CAM_MAX_QUEUES];	/* 64..3135 */
 };
 
 #ifdef __KERNEL__

@@ -29,9 +29,10 @@
 
 识别方式（阶段 0 实测校准）：
 
-- **P1（mtk-cam）**：`q->mem_ops == mtk_cam_dma_contig_memops`（模块导出符号）。队列内嵌在 `struct mtk_cam_video_device` 中，可 `container_of(q, struct mtk_cam_video_device, vb2_q)` 读 `desc.name`、`uid.pipe_id`、`active_fmt`；
+- **P1（mtk-cam）**：`q->ops == mtk_cam_vb2_ops` 或 `q->mem_ops == mtk_cam_dma_contig_memops`。队列内嵌在 `struct mtk_cam_video_device` 中，可 `container_of(q, struct mtk_cam_video_device, vb2_q)` 读 `desc.name`、`uid.pipe_id`、`uid.id`、`active_fmt`；
 - **P2（imgsys）**：`q->ops == mtk_imgsys_vb2_video_ops`（模块内 static 符号）。阶段 0 只计数（格式在 P2 自己的 `vdev_fmt`，不进首期范围）；
-- 两个模块符号用 `kallsyms_lookup_name()` 懒解析。5.10 的实现会继续查模块符号（`kernel/kallsyms.c` 末尾 `module_kallsyms_lookup_name`），因此 Image 内建代码能找到它们；
+- **未识别队列**：也建槽位并记录 `type/memory/num_planes/plane0_len`，`name` 填 `q->ops`（为空时用 `mem_ops`）的符号名（`sprint_symbol` 截断，`kind=0`），用于定位 App 实际读取的队列；
+- 三个模块符号用 `kallsyms_lookup_name()` 懒解析。5.10 的实现会继续查模块符号（`kernel/kallsyms.c` 末尾 `module_kallsyms_lookup_name`），因此 Image 内建代码能找到它们；
 - buffer 像素地址：`vb2_plane_vaddr(vb, plane)` → `mem_ops->vaddr` → `dma_buf_vmap`（P1）。
 
 ## 2. ABI
@@ -61,18 +62,18 @@ struct htfg_cam_cfg {   /* 8 字节 */
 
 ### op 18 `HTFG_OP_CAM_STATUS`
 
-`buf` 指向 832 字节（`HTFG_CAM_STATUS_SIZE = 64 + 8 × 96`），`len >= 832`；出 `count = 832`。
+`buf` 指向 3136 字节（`HTFG_CAM_STATUS_SIZE = 64 + 32 × 96`），`len >= 3136`；出 `count = 3136`。
 
 头部（64 字节）：
 
 | 偏移 | 字段 | 含义 |
 |---|---|---|
-| 0 | `size` | 832 |
-| 4 | `version` | 当前 1 |
+| 0 | `size` | 3136 |
+| 4 | `version` | 当前 2 |
 | 8 | `flags` | 当前 `HTFG_CAM_F_DIAG_ON` / 0 |
-| 12 | `q_count` | 已使用的队列槽位数（≤ 8） |
+| 12 | `q_count` | 已使用的队列槽位数（≤ 32） |
 | 16 | `total_dqbuf` | 诊断开启期间**所有** vb2 dqbuf 次数（含非相机） |
-| 20 | `cam_dqbuf` | 识别为相机队列（P1/P2）的 dqbuf 次数 |
+| 20 | `cam_dqbuf` | 已记录队列（P1/P2/未识别）的 dqbuf 次数 |
 | 24 | `ident_p1` | 新建的 P1 队列槽位数 |
 | 28 | `ident_p2` | 新建的 P2 队列槽位数 |
 | 32 | `sym_p1` | `mtk_cam_dma_contig_memops` 已解析 |
@@ -80,9 +81,11 @@ struct htfg_cam_cfg {   /* 8 字节 */
 | 40 | `last_us` | 最近一次钩子总耗时（微秒） |
 | 44 | `atomic_skip` | 原子/中断上下文跳过次数（正常应为 0） |
 | 48 | `gen` | RESET 代次 |
-| 52..63 | `reserved[3]` | 保留 |
+| 52 | `slot_overflow` | 槽位满（>32 队列）后未记录的 dqbuf 次数 |
+| 56 | `unk_dqbuf` | 未识别队列的 dqbuf 次数 |
+| 60 | `sym_p1_ops` | `mtk_cam_vb2_ops` 已解析 |
 
-每队列项（96 字节，共 8 项，从偏移 64 开始）：
+每队列项（96 字节，共 32 项，从偏移 64 开始）：
 
 | 偏移 | 字段 | 含义 |
 |---|---|---|
@@ -102,15 +105,18 @@ struct htfg_cam_cfg {   /* 8 字节 */
 | 52 | `plane0_len` | `vb->planes[0].length`（HAL 分配的实际 buffer 长度） |
 | 56 | `last_us` | 该队列最近一次钩子耗时（微秒） |
 | 60 | `pipe_id` | P1 `uid.pipe_id`；P2 为 0 |
-| 64..79 | `name[16]` | P1 节点 `desc.name`（截断，含 NUL）；P2 固定 `p2-imgsys` |
-| 80..95 | `reserved[4]` | 保留 |
+| 64..79 | `name[16]` | P1 节点 `desc.name`（截断，含 NUL）；P2 固定 `p2-imgsys`；未识别队列为 `q->ops`/`mem_ops` 符号名 |
+| 80 | `kind` | 0=未识别、1=P1、2=P2 |
+| 84 | `node_id` | P1 `uid.id`；其他为 0 |
+| 88 | `qops_p1` | `q->ops == mtk_cam_vb2_ops` |
+| 92 | `qmem_p1` | `q->mem_ops == mtk_cam_dma_contig_memops` |
 
 字段判读提示：
 
 - `type`：9 = `VIDEO_CAPTURE_MPLANE`、10 = `VIDEO_OUTPUT_MPLANE`、13 = `META_CAPTURE`、14 = `META_OUTPUT`（1/2 为单平面 CAPTURE/OUTPUT）；
 - `memory`：1 = MMAP、2 = USERPTR、4 = DMABUF（相机 HAL 预期为 4）；
 - `pxfmt` 是 little-endian fourcc：例如 NV12 = `0x3231564E`、NV21 = `0x3132564E`；meta 节点为 dataformat；
-- 队列按 `q` 指针归并，最多记录 8 个；第 9 个起的相机队列只计入 `total_dqbuf`，不建槽位。
+- 队列按 `q` 指针归并，最多记录 32 个；超出后只计入 `total_dqbuf` 与 `slot_overflow`，不建槽位。
 
 ## 3. 内核实现要点
 
@@ -118,6 +124,7 @@ struct htfg_cam_cfg {   /* 8 字节 */
   - 按 pinned 源码镜像 `struct mtk_cam_video_device` 的布局（`uid` / `desc` / `enabled` / `vb2_q` / `vdev` / `pad` / `active_fmt`，只复制到 `active_fmt`；其余成员不影响前面成员的偏移）。`struct vb2_queue`、`struct video_device`、`struct media_pad`、`struct v4l2_format` 直接用内核真实类型，因此容器偏移与模块一致；
   - 模块内存里的 `desc.name` 指针与字符串用 `copy_from_kernel_nofault` 读（容错，不因坏指针 oops）；
   - `active_fmt` 按 `type` 分派读 `pix_mp` / `pix` / `meta`；
+  - 所有经过 `vb2_core_dqbuf()` 的队列都建槽位（最多 32 个）；未识别队列用 `sprint_symbol()` 把 `q->ops`（为空时 `mem_ops`）符号名写进 `name`，并逐帧更新 `qops_p1/qmem_p1`，便于定位 App 实际读取的 buffer；
   - 全局 `mutex` 保护计数与槽位；`vb2_plane_vaddr` 首次可能 `dma_buf_vmap` 睡眠，钩子运行在 dqbuf 进程上下文（若在中断/原子上下文则 `atomic_skip++` 并直接返回）；
   - vaddr 采样只在该队列前 5 次 dqbuf 以及每 30 次一次执行，且每个 buffer 最多看 2 个 plane、每 plane 只读前 64 字节，`memchr_inv` 判断全零，开销可忽略；
   - 诊断关闭时钩子只有两次分支判断（`vb` 判空 + `READ_ONCE(htg_cam_diag_on)`）；
@@ -147,12 +154,12 @@ struct htfg_cam_cfg {   /* 8 字节 */
 
 `com.baidu.myapplicationtest.CameraDiagActivity`（exported=true，仅供 adb 直达）：
 
-- 纯 Java，`Os.mmap` + `Os.prctl`（magic `0x48544647`，ABI tag `0x48544632`），映射三个文件：`files/cam_diag/t_op.bin`(40)、`t_cfg.bin`(8)、`t_status.bin`(832)；
+- 纯 Java，`Os.mmap` + `Os.prctl`（magic `0x48544647`，ABI tag `0x48544632`），映射三个文件：`files/cam_diag/t_op.bin`(40)、`t_cfg.bin`(8)、`t_status.bin`(3136)；
 - 页面自己用 Camera2 打开前后摄，`ImageReader`（`YUV_420_888`，优先 1920×1080，否则 ≤1080p 最大尺寸）作为输出，`TEMPLATE_PREVIEW` + `setRepeatingRequest`，默认持续 8 秒后自动关闭；
 - 按钮：后摄 8s / 前摄 8s / 重置并开启诊断 / 关闭诊断 / 读取状态并保存；
 - 自动模式：`adb shell am start -S -n com.baidu.myapplicationtest/.CameraDiagActivity --ez auto true --es camera back|front|both --ei seconds 8`（`both` = 后摄跑完自动跑前摄，然后保存）；
 - 每次启动相机前发 `CAM_CTRL RESET|DIAG_ON`，结束后读 `CAM_STATUS`，写 `getExternalFilesDir(null)/calib/cam_diag_yyyyMMdd_HHmmss.json`；logcat 标签 `CamDiag`；
-- JSON 内容 = 头部字段 + `queues[]`（name/pipe_id/dqbuf/vaddr_ok/vaddr_fail/zero_seen/type/memory/num_planes/pxfmt/width/height/bpl/sizeimage/plane0_len/last_us）；
+- JSON 内容 = 头部字段（含 `slot_overflow/unk_dqbuf/sym_p1_ops`）+ `queues[]`（name/kind/node_id/qops_p1/qmem_p1/pipe_id/dqbuf/vaddr_ok/vaddr_fail/zero_seen/type/memory/num_planes/pxfmt/width/height/bpl/sizeimage/plane0_len/last_us）；
 - 通道级 `-EINVAL` 冷验签按惯例短重试 10×5ms；页面不涉及 root。
 
 ## 6. 真机验证（阶段 0）
@@ -170,7 +177,8 @@ struct htfg_cam_cfg {   /* 8 字节 */
 - `zero_seen` 占 `vaddr_ok` 比例低——**必须在明亮场景下判断**（前 64 字节是左上角 Y 面，镜头遮挡/全黑场景会天然全零）；
 - `last_us` 首次采样可能因 `dma_buf_vmap` 偏高，后续应远小于一帧间隔（1080p30 约 33ms）；
 - 前后摄出现不同的 `pipe_id`/队列（前后摄各有一套 P1 队列）；
-- `atomic_skip == 0`；
+- `atomic_skip == 0`、`slot_overflow == 0`；
+- App 的 ImageReader 尺寸（页面“预览中 WxH”）能在表中找到对应 `plane0_len` 的队列；若只在 `kind=0` 的未识别队列里出现，记录其 `name`（`q->ops` 符号）与 `qmem_p1/qops_p1`；
 - 全流诊断能列出预览、录像、拍照分别使用的队列；若目标场景使用 preview 以外的流，阶段 1 前需决定是否扩大覆盖；
 - 失败（`cam_dqbuf == 0`、识别失败、vaddr 全失败、`name` 乱码或 `pipe_id` 异常）则停下重新评估，不进入阶段 1。
 
@@ -185,6 +193,8 @@ struct htfg_cam_cfg {   /* 8 字节 */
 | `zero_seen` 偏高 | 场景全黑/镜头遮挡；或读到未填充 plane | 换明亮场景重测；区分 plane 类型 |
 | `last_us` 首次很大 | 首次 `dma_buf_vmap` 开销 | 看后续采样是否回落 |
 | `ident_p2>0` 但无 P1 槽位 | 目标流只出现在 imgsys（P2） | 阶段 1 需覆盖 P2，或确认目标场景实际用 P1 预览 |
+| `slot_overflow>0` | 活动队列超过 32 个 | 再扩 `HTFG_CAM_MAX_QUEUES`，或按 `kind/type` 过滤无关队列 |
+| 只有 `kind=0` 队列的 buffer 大小匹配 App 流 | App 流走非 P1/P2 的 vb2 队列 | 按 `name` 的 `q->ops` 符号扩展识别与覆盖点 |
 
 ## 8. 阶段 1（PoC 通过后）：仅预览替换
 
@@ -207,4 +217,10 @@ struct htfg_cam_cfg {   /* 8 字节 */
 
 ## 10. 真机测试记录
 
-- 2026-12-13：阶段 0 首版代码完成（`htfg.h` CAM ABI、`htg_cam.c/h`、`patch_vb2.py`、dispatch/Kconfig/Makefile/apply/verify、`CameraDiagActivity`）。未编译、未刷机，等待用户构建与真机诊断；判据见 §6，结果回填本节。
+- 2026-12-13：阶段 0 首版代码完成（`htfg.h` CAM ABI、`htg_cam.c/h`、`patch_vb2.py`、dispatch/Kconfig/Makefile/apply/verify、`CameraDiagActivity`）。用户云构建、刷机并实测。
+- **v1（8 槽）真机结果**：
+  - 后摄 8s（`CameraDiagActivity` 自动模式）：`symP1=1/symP2=1`、`identP1=8`、`identP2=0`、`cam_dqbuf=1579/total=2710`；8 个队列为 raw-0 p/m/r/d + mraw-0（meta 为主），其中 NV12 640×480；全部 `vaddr 11/0`、`zero_seen=0`；
+  - 前摄 8s：`identP1=7`、`identP2=1`（imgsys `type=10` OUTPUT，dqbuf 702，`plane0_len=238544`）；NV12 640×482，另有 `12AP` 1920×1444、`12CP` 960×722 两路高位宽队列；全部 `vaddr 12/0`、`zero_seen=0`；
+  - 全流（系统相机预览 + 拍照 + 录像）：8 槽全满；出现 `12AF` 1632×918（`plane0_len=2916352`，`zero_seen=31/37`）、`12CP` 816×460、`12AP` 1152×864、`MBBA` 4624×3468（20 MB Bayer）、GREY 576×336、NV12 640×360；
+  - 页面确认 App 的 ImageReader 实际为 1920×1080，但表中没有约 3.1 MB 的 buffer；后摄 `total_dqbuf - cam_dqbuf = 1131` 次 dqbuf 未被识别 → 8 槽上限可能截断真实队列，或 App 流走未识别的 `ops/mem_ops` 路径。
+- **v2 调整（2026-12-13）**：槽位 8→32；所有 vb2 队列都记录（未识别队列写 `q->ops` 符号名）；qstat 新增 `kind/node_id/qops_p1/qmem_p1`；头部新增 `slot_overflow/unk_dqbuf/sym_p1_ops`；`CAM_STATUS` 832→3136 字节。待用户重编内核 + MyApplication 后复测，判据见 §6。

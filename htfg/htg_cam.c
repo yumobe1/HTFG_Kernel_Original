@@ -102,11 +102,14 @@ static u32 htg_cam_total_dqbuf;
 static u32 htg_cam_cam_dqbuf;
 static u32 htg_cam_ident_p1;
 static u32 htg_cam_ident_p2;
+static u32 htg_cam_slot_overflow;
+static u32 htg_cam_unk_dqbuf;
 static u32 htg_cam_last_us;
 static atomic_t htg_cam_atomic_skip = ATOMIC_INIT(0);
 
 /* Resolved module symbols; 0 = not found yet. */
 static unsigned long htg_cam_p1_memops;
+static unsigned long htg_cam_p1_ops;
 static unsigned long htg_cam_p2_ops;
 static unsigned long htg_cam_resolve_next;
 
@@ -125,6 +128,8 @@ static void htg_cam_reset_locked(void)
 	htg_cam_cam_dqbuf = 0;
 	htg_cam_ident_p1 = 0;
 	htg_cam_ident_p2 = 0;
+	htg_cam_slot_overflow = 0;
+	htg_cam_unk_dqbuf = 0;
 	htg_cam_last_us = 0;
 	atomic_set(&htg_cam_atomic_skip, 0);
 	htg_cam_gen++;
@@ -133,7 +138,7 @@ static void htg_cam_reset_locked(void)
 
 static void htg_cam_resolve_locked(bool force)
 {
-	if (htg_cam_p1_memops && htg_cam_p2_ops)
+	if (htg_cam_p1_memops && htg_cam_p1_ops && htg_cam_p2_ops)
 		return;
 	if (!force && time_before(jiffies, htg_cam_resolve_next))
 		return;
@@ -141,6 +146,9 @@ static void htg_cam_resolve_locked(bool force)
 	if (!htg_cam_p1_memops)
 		htg_cam_p1_memops =
 			kallsyms_lookup_name("mtk_cam_dma_contig_memops");
+	if (!htg_cam_p1_ops)
+		htg_cam_p1_ops =
+			kallsyms_lookup_name("mtk_cam_vb2_ops");
 	if (!htg_cam_p2_ops)
 		htg_cam_p2_ops =
 			kallsyms_lookup_name("mtk_imgsys_vb2_video_ops");
@@ -184,6 +192,29 @@ static void htg_cam_read_name_locked(const struct htg_cam_video_device *node,
 	if (copy_from_kernel_nofault(dst, name, HTFG_CAM_NAME_LEN - 1))
 		memset(dst, 0, HTFG_CAM_NAME_LEN);
 	dst[HTFG_CAM_NAME_LEN - 1] = '\0';
+}
+
+/*
+ * Name an unidentified queue by its vb2_ops (or mem_ops) symbol.  Only
+ * called once per slot, so the module symbol lookup is not hot.
+ */
+static void htg_cam_ops_name_locked(struct vb2_queue *q, char *dst)
+{
+	/* sprint_symbol() requires a KSYM_NAME_LEN buffer. */
+	char tmp[KSYM_NAME_LEN];
+	unsigned long addr;
+	u32 i;
+
+	memset(dst, 0, HTFG_CAM_NAME_LEN);
+	addr = (unsigned long)q->ops;
+	if (!addr)
+		addr = (unsigned long)q->mem_ops;
+	if (!addr)
+		return;
+	memset(tmp, 0, sizeof(tmp));
+	sprint_symbol(tmp, addr);
+	for (i = 0; i < HTFG_CAM_NAME_LEN - 1 && tmp[i] && tmp[i] != ' '; i++)
+		dst[i] = tmp[i];
 }
 
 static void htg_cam_read_fmt_locked(struct htfg_cam_qstat *st,
@@ -253,19 +284,22 @@ static void htg_cam_sample_locked(struct vb2_buffer *vb,
 /*
  * Called from vb2_core_dqbuf() after __vb2_dqbuf(vb).
  *
- * mtk-cam P1 queues are identified by q->mem_ops ==
- * mtk_cam_dma_contig_memops (an exported module symbol).  imgsys P2
- * queues are identified by q->ops == mtk_imgsys_vb2_video_ops and are
- * counted only (phase 0 is preview-only).
+ * mtk-cam P1 queues are identified by q->ops == mtk_cam_vb2_ops or
+ * q->mem_ops == mtk_cam_dma_contig_memops.  imgsys P2 queues are
+ * identified by q->ops == mtk_imgsys_vb2_video_ops and are counted only
+ * (phase 0 is preview-only).  Every other vb2 queue also gets a slot
+ * (up to HTFG_CAM_MAX_QUEUES) and is named by its q->ops symbol so the
+ * queue that feeds the app-facing buffer can be located.
  */
 noinline void htg_cam_on_dqbuf(struct vb2_buffer *vb)
 {
 	struct vb2_queue *q;
 	struct htg_cam_slot *slot;
+	const struct vb2_ops *p1_ops;
 	const struct vb2_mem_ops *p1_memops;
 	const struct vb2_ops *p2_ops;
 	u64 t0, t1;
-	bool p1;
+	bool p1, p2;
 
 	if (!vb || !vb->vb2_queue)
 		return;
@@ -281,34 +315,56 @@ noinline void htg_cam_on_dqbuf(struct vb2_buffer *vb)
 
 	mutex_lock(&htg_cam_lock);
 	htg_cam_resolve_locked(false);
+	p1_ops = (const struct vb2_ops *)htg_cam_p1_ops;
 	p1_memops = (const struct vb2_mem_ops *)htg_cam_p1_memops;
 	p2_ops = (const struct vb2_ops *)htg_cam_p2_ops;
 
 	htg_cam_total_dqbuf++;
 	slot = htg_cam_find_locked(q);
-	p1 = p1_memops && q->mem_ops == p1_memops;
+	p1 = (p1_ops && q->ops == p1_ops) ||
+	     (p1_memops && q->mem_ops == p1_memops);
+	p2 = !p1 && p2_ops && q->ops == p2_ops;
 
-	if (!slot && p1) {
+	if (!slot) {
 		slot = htg_cam_alloc_locked(q);
-		if (slot) {
-			const struct htg_cam_video_device *node =
-				container_of(q, struct htg_cam_video_device,
-					     vb2_q);
-
-			htg_cam_read_name_locked(node, slot->st.name);
-			slot->st.pipe_id = node->uid.pipe_id;
+		if (!slot)
+			htg_cam_slot_overflow++;
+		else if (p1)
 			htg_cam_ident_p1++;
-		}
-	} else if (!slot && p2_ops && q->ops == p2_ops) {
-		slot = htg_cam_alloc_locked(q);
-		if (slot) {
-			strscpy(slot->st.name, "p2-imgsys",
-				HTFG_CAM_NAME_LEN);
+		else if (p2)
 			htg_cam_ident_p2++;
-		}
 	}
 
 	if (slot) {
+		u32 kind = p1 ? HTFG_CAM_KIND_P1 :
+			   p2 ? HTFG_CAM_KIND_P2 :
+				HTFG_CAM_KIND_UNKNOWN;
+
+		if (slot->st.kind != kind ||
+		    (kind == HTFG_CAM_KIND_UNKNOWN && !slot->st.name[0])) {
+			slot->st.kind = kind;
+			if (kind == HTFG_CAM_KIND_P1) {
+				const struct htg_cam_video_device *node =
+					container_of(q,
+						     struct htg_cam_video_device,
+						     vb2_q);
+
+				htg_cam_read_name_locked(node, slot->st.name);
+				slot->st.pipe_id = node->uid.pipe_id;
+				slot->st.node_id = node->uid.id;
+			} else if (kind == HTFG_CAM_KIND_P2) {
+				strscpy(slot->st.name, "p2-imgsys",
+					HTFG_CAM_NAME_LEN);
+			} else {
+				htg_cam_ops_name_locked(q, slot->st.name);
+			}
+		}
+		slot->st.qops_p1 = (p1_ops && q->ops == p1_ops) ? 1 : 0;
+		slot->st.qmem_p1 =
+			(p1_memops && q->mem_ops == p1_memops) ? 1 : 0;
+
+		if (kind == HTFG_CAM_KIND_UNKNOWN)
+			htg_cam_unk_dqbuf++;
 		htg_cam_cam_dqbuf++;
 		slot->st.dqbuf_calls++;
 		slot->st.type = vb->type;
@@ -402,7 +458,7 @@ void htg_cam_op_status(struct htfg_op *kop)
 
 	mutex_lock(&htg_cam_lock);
 	st.size = HTFG_CAM_STATUS_SIZE;
-	st.version = 1;
+	st.version = 2;
 	st.flags = htg_cam_diag_on ? HTFG_CAM_F_DIAG_ON : 0;
 	st.q_count = htg_cam_q_count;
 	st.total_dqbuf = htg_cam_total_dqbuf;
@@ -414,6 +470,9 @@ void htg_cam_op_status(struct htfg_op *kop)
 	st.last_us = READ_ONCE(htg_cam_last_us);
 	st.atomic_skip = (u32)atomic_read(&htg_cam_atomic_skip);
 	st.gen = htg_cam_gen;
+	st.slot_overflow = htg_cam_slot_overflow;
+	st.unk_dqbuf = htg_cam_unk_dqbuf;
+	st.sym_p1_ops = htg_cam_p1_ops ? 1 : 0;
 	for (i = 0; i < htg_cam_q_count && i < HTFG_CAM_MAX_QUEUES; i++)
 		st.q[i] = htg_cam_slots[i].st;
 	mutex_unlock(&htg_cam_lock);
