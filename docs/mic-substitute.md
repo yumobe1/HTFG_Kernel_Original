@@ -137,10 +137,11 @@ struct htfg_mic_cfg {   /* 32 字节 */
   - `com.huantian.kernelcontrol.mic.HT_MicSubstitute`：纯 Java `Os.mmap` + `Os.prctl`，三个内部映射文件（op/cfg+status/1 MiB PCM）；`enable()` 不循环，`rewind()` 只把源位置归零。
   - `com.huantian.kernelcontrol.mic.AudioFileDecoder`：`MediaExtractor` + `MediaCodec` 解码为单声道 S16 PCM；保留源采样率；上限 16 MiB。
   - `com.huantian.activity.MicSubstituteActivity`：页面打开自动加载 `assets/音源文件.m4a`（或 `SOURCE_FILE_OVERRIDE`）、解码、上传、启用、环境声开关/增益（页面默认开启，增益 200）、`回到开头`、状态、15 秒自录验证（自录前自动 rewind，用于覆盖音源结束后的尾部）。页面销毁时关闭替换并删除本页生成的 `mic_src.pcm`/assets 副本；`files/mic` 与 `external/mic` 已从 Auto Backup/data-transfer 规则排除。
-  - `com.huantian.kernelcontrol.mic.HT_MicManager`：脚本用静态会话封装。`start(Context, File)` 每次换新音源：**解码 → 停止旧替换 → `flush` → 分块 `feed` → `enable`**（ENABLE 归零，从头播放）；先解码可保证解码失败时旧会话不受影响，但解码完成到启用之间仍有一小段真实麦克风窗口。`close()` 停止 → `flush` → 释放映射 → 删除临时 PCM。默认环境声开启（增益 200）、5 分钟超时；可重载传入 `ambient/ambientGain/fileGain/timeoutMs`。所有公开方法不抛异常，成功返回 0，失败返回负 errno（本地错误 -EINVAL/-ENOENT/-EIO；解码结果超过 16 MiB 为 -EFBIG）。冷验签（通道级 -EINVAL）在内部做有限重试（status 预热约 300 ms + 操作 3×20 ms）。失败阶段语义：参数/文件/解码/截断失败发生在停止旧会话之前，旧会话保持启用；`flush/feed/enable` 失败会尽力关闭替换，旧会话可能已被停止——不要在 `start` 失败后无条件 `close()`。`HT_MicSubstitute` 的映射文件名固定，同一进程只应存在一个实例（多进程各建一份会互相覆盖参数）；脚本统一用本类。
+  - `com.huantian.kernelcontrol.mic.HT_MicManager`：脚本用静态会话封装。`start(Context, File)` 每次换新音源：**解码 → 停止旧替换 → `flush` → 分块 `feed` → `enable`**（ENABLE 归零，从头播放）；先解码可保证解码失败时旧会话不受影响，但解码完成到启用之间仍有一小段真实麦克风窗口。`close()` 停止 → `flush` → 释放映射 → 删除临时 PCM。默认环境声开启（增益 200）、5 分钟超时；可重载传入 `ambient/ambientGain/fileGain/timeoutMs`。所有公开方法不抛异常，成功返回 0，失败返回负 errno（本地错误 -EINVAL/-ENOENT/-EIO；解码结果超过 16 MiB 为 -EFBIG）。冷验签（通道级 -EINVAL）在内部做有限重试（status 预热约 300 ms + 操作 3×20 ms）。失败阶段语义：参数/文件/解码/截断失败发生在停止旧会话之前，旧会话保持启用；`flush/feed/enable` 失败会尽力关闭替换，旧会话可能已被停止——不要在 `start` 失败后无条件 `close()`。`cleanup(Context)` 供 App 启动时在后台线程调用一次：删除 `files/mic` 下已知的映射页/解码 PCM/测试页残留，并临时打开通道尽力 `disable/flush` 上一次进程遗留的替换（best-effort，不改变返回值）；不删除 `external/mic` 自录 WAV，内核 vmalloc 内容无法从用户态擦除；当前有 Manager 会话时返回 `-EBUSY`。UI_Fetch_KM 已在 `HTApplication.onCreate` 用后台线程自动调用。同一音源连续录音用 `rewind()` 把源位置归零、用 `update(ambient, ambientGain, fileGain)` 热调环境声/增益，不需要重新 `start`；只有更换音源才重新 `start`。`HT_MicSubstitute` 的映射文件名固定，同一进程只应存在一个实例（多进程各建一份会互相覆盖参数）；脚本统一用本类。
 - **每次新录音从开头**由调用方显式保证：脚本在触发目标录音手势前调用 `rewind()`；测试页在每次微信长按前点「回到开头」。内核不做 START 自动归零，避免超长录音中途重启输入流时重播音源。
 - 测试页：`MyApplication` 的 `MicSubstituteTestActivity`（`--ez auto true --ei ambient 0|1`）自动跑 diag/substitute/control，写 `mic_truth.json` 与 WAV。
 - 分析：`tools/calib/mic_check.py <calib_dir>`，纯 stdlib，检查路径计数、440Hz 能量占比、control 负样本。
+- 格式验证页（2026-12-08）：`MyApplication` 的 `MicFormatTestActivity`（`--ez auto true`）上传 10s 1 kHz 正弦，纯替换（不循环）下以 `PCM_FLOAT` / `PCM_32BIT` 立体声录 15s（前 10s 文件段、后 5s 尾部抖动段），再录 5s PCM16 对照；写 `mic_fmt_truth.json` 与 raw/WAV 到 `getExternalFilesDir(null)/calib/`。分析：`tools/calib/mic_fmt_check.py <calib_dir>`（文件段低 8 位非零率与 L/R 不等率；尾部 |样本| 256..511、整帧同号、L/R 幅度差；PCM16 的 RMS/1 kHz 能量/过零率）。若低 8 位恒 0，说明 AudioFlinger 用户态链路被量化到 16-bit，S24 低位不可见（链路限制，不是内核 dither 错误）。
 
 ## 6. 验证矩阵
 
@@ -184,3 +185,13 @@ struct htfg_mic_cfg {   /* 32 字节 */
 - **首版 strict S16（commit ddb6ed2）**：enable 成功、`state=1`；507 次 capture copy 全部 `mismatch_calls=507`、`substituted_calls=0`；`substitute.wav` 全 0（RMS 0.00），`control.wav` 为真实环境声（RMS 22.55）→ 根因确认为 runtime `S24_LE`，不是权限、通道或解码问题。
 - **本地修复（待重编刷入）**：`htg_mic.c` 增加 `S24_LE`/`S32_LE` 输出支持——源单声道 S16 分别左移 8/16 位放入 32-bit 容器的低 24 位/32 位，环境声按对应格式读回、混音、饱和限幅。依据：ALSA `S24_LE` 定义为 32-bit 容器低 3 字节；MTK `default_read_copy` 对 DMA 区做原样 `copy_to_user`，HAL 按 `S24_LE` 解释，故按低 24 位写入。
 - **复测判据**：`substituted_calls>0`、`mismatch_calls=0`；`substitute.wav` 与 `source.pcm` 相关且 RMS 量级一致；`control.wav` 不相关；`state` 在录音期间保持 1。
+
+## 9. 格式验证记录（2026-12-08）
+
+用 `MicFormatTestActivity`（10 s / 1 kHz 正弦、纯替换、不循环、PCM_32BIT 立体声 15 s + PCM16 对照 5 s）实测，`tools/calib/mic_fmt_check.py` 分析：
+
+- **格式自检**：`PCM_FLOAT` 对 UNPROCESSED/MIC/VOICE_RECOGNITION 均不可用；`PCM_32BIT` 经 UNPROCESSED 可用（source=UNPROCESSED）。
+- **客户端链路是 16-bit**：PCM_32BIT raw 全部样本为 `s16 << 16`，低 16 位恒 0；纯替换段低 8 位非零率 0.0000。L/R 是同一 1 kHz 正弦（相关性 ≈1.0），仅存在约 0.957 的固定声道增益差（HAL 链路），不是 dither。结论：S24 低 8 位抖动在本机 App 侧不可观测，属 AudioFlinger/框架链路限制，不是内核 dither 错误。
+- **替换与尾部**：status `last_format=6`（S24_LE）、`last_rate=48000`、`last_channels=2`、`copy_calls=759`、`substituted_calls=759`、`silence_frames=248640`、`src_pos_frames=480000`。raw 前 10.0 s 为 1 kHz 正弦（L 幅度约 18392、R 约 17611，HAL 采集增益约 1.5×），第 10.0 秒整点切换为尾部抖动；尾部（10.5–14.5 s）16-bit 域：L/R 各自零样本约 3%，整帧全零仅 0.27%，非零帧 L/R 同号率 0.91 → **尾部非静音，不存在“无数据”风险**；256..511 S24 LSB 的精确形态在 16-bit 链路上不可复核。
+- **PCM16 对照**：1 kHz 正弦存在（RMS 18060、Goertzel 1 kHz 幅度 25538、过零率 2000/s）；MIC 路径 HAL 采集增益约 2.1×，源内容正确。
+- **结论**：内核替换、10 s 源耗尽边界、尾部抖动均正常；App 侧 24/32-bit 低位验证在本机不可行（客户端链路 16-bit），代码级 dither 依构造保证正确，实践判据仍以微信 15 s 无“录制错误”为准。
