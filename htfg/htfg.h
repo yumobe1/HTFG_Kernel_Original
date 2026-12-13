@@ -441,14 +441,20 @@ struct htfg_mic_status {
  *
  * CAM_CTRL（op 16）：buf = struct htfg_cam_cfg、len >= 8；
  *   flags 支持 RESET / DIAG_ON / DIAG_OFF，出 count=当前是否诊断开启。
- * CAM_FEED（op 17）：阶段 0.5 临时写探针（ARM/OFF/STATUS），用于验证
- *   P1 队列是否为 App 预览的上游；阶段 1 将扩展为帧上传。
+ * CAM_FEED（op 17）：ARM/OFF/STATUS = 临时写探针（填充固定值）；
+ *   LIVE = 阶段 1 帧替换布防（dqbuf 处用 CAM_FRAME 上传的最新帧覆盖）。
  * CAM_STATUS（op 18）：buf = struct htfg_cam_status、
  *   len >= HTFG_CAM_STATUS_SIZE；出 count=HTFG_CAM_STATUS_SIZE。
+ * CAM_FRAME（op 19）：buf = 原始 plane0 帧数据、len = 字节数；
+ *   上传一帧到内核槽位，供 LIVE 替换使用。
+ * CAM_TARGET（op 20）：buf = struct htfg_cam_target；查询目标 P1 队列的
+ *   active_fmt/plane0_len（客户端据此缩放与打包）。
  */
 #define HTFG_OP_CAM_CTRL	16	/* 查询/重置/开关诊断采样 */
-#define HTFG_OP_CAM_FEED	17	/* 预留：阶段 1 上传替换帧 */
+#define HTFG_OP_CAM_FEED	17	/* 写探针 / 帧替换布防 */
 #define HTFG_OP_CAM_STATUS	18	/* 读诊断状态 */
+#define HTFG_OP_CAM_FRAME	19	/* 上传一帧原始 plane0 数据 */
+#define HTFG_OP_CAM_TARGET	20	/* 查询目标队列参数 */
 
 #define HTFG_CAM_F_RESET	(1u << 0)	/* 清零计数与队列表 */
 #define HTFG_CAM_F_DIAG_ON	(1u << 1)	/* 打开诊断采样（含 vaddr 探测） */
@@ -472,25 +478,43 @@ struct htfg_cam_cfg {
 	uint32_t flags;		/* 入：HTFG_CAM_F_* */
 };
 
-/* CAM_FEED（op 17）：临时写探针 */
+/* CAM_FEED（op 17）：写探针 / 帧替换布防 */
 #define HTFG_CAM_FEED_SIZE	32	/* sizeof(struct htfg_cam_feed) */
-#define HTFG_CAM_FEED_F_ARM	(1u << 0)	/* 布防 */
+#define HTFG_CAM_FEED_F_ARM	(1u << 0)	/* 布防写探针（填充 value） */
 #define HTFG_CAM_FEED_F_OFF	(1u << 1)	/* 撤防 */
 #define HTFG_CAM_FEED_F_STATUS	(1u << 2)	/* 查询：count=写次数 out=失败数 */
+#define HTFG_CAM_FEED_F_LIVE	(1u << 3)	/* 布防帧替换（用 CAM_FRAME 的帧） */
 #define HTFG_CAM_FEED_F_ALL	(HTFG_CAM_FEED_F_ARM | HTFG_CAM_FEED_F_OFF | \
-				 HTFG_CAM_FEED_F_STATUS)
+				 HTFG_CAM_FEED_F_STATUS | HTFG_CAM_FEED_F_LIVE)
 #define HTFG_CAM_FEED_ANY_PIPE	0xffffffffu
 #define HTFG_CAM_FEED_MAX_LEN	(16u << 20)	/* offset/length 上限 */
 
 struct htfg_cam_feed {
 	uint32_t size;		/* 0  必须 = 32 */
 	uint32_t flags;		/* 4  HTFG_CAM_FEED_F_* */
-	uint32_t node_id;	/* 8  目标 P1 uid.id（如 yuvo-1 = 9） */
-	uint32_t frames;	/* 12 要填充的 dqbuf 帧数；0 = 关闭 */
-	uint32_t offset;	/* 16 plane0 内偏移 */
-	uint32_t length;	/* 20 填充字节数；0 = 到 plane0 末尾 */
-	uint32_t value;		/* 24 填充值（低 8 位） */
+	uint32_t node_id;	/* 8  目标 P1 uid.id（本机预览 = yuvo-2 = 10） */
+	uint32_t frames;	/* 12 覆盖/填充的 dqbuf 帧数；0 = 关闭 */
+	uint32_t offset;	/* 16 写探针 plane0 内偏移（LIVE 忽略） */
+	uint32_t length;	/* 20 写探针填充字节数（LIVE 忽略） */
+	uint32_t value;		/* 24 写探针填充值（低 8 位；LIVE 忽略） */
 	uint32_t pipe_id;	/* 28 0xffffffff = 任意 */
+};
+
+/* CAM_FRAME（op 19）：上传一帧原始 plane0 数据（紧凑/按目标布局） */
+#define HTFG_CAM_FRAME_MAX	(16u << 20)	/* 单帧字节数上限 */
+
+/* CAM_TARGET（op 20）：目标队列参数 */
+#define HTFG_CAM_TARGET_SIZE	32	/* sizeof(struct htfg_cam_target) */
+
+struct htfg_cam_target {
+	uint32_t size;		/* 0  入：必须 = 32 */
+	uint32_t node_id;	/* 4  入：目标 P1 uid.id；0=当前布防节点 */
+	uint32_t width;		/* 8  出：active_fmt 宽 */
+	uint32_t height;	/* 12 出：active_fmt 高 */
+	uint32_t bytesperline;	/* 16 出：plane0 bytesperline */
+	uint32_t pixfmt;	/* 20 出：fourcc */
+	uint32_t plane0_len;	/* 24 出：vb->planes[0].length（上传帧建议字节数） */
+	uint32_t seen;		/* 28 出：该队列 dqbuf 次数（0=尚未出现） */
 };
 
 struct htfg_cam_qstat {

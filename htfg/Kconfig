@@ -56,14 +56,15 @@ config HTFG
 	  SND_SOC=y; the source is resampled to the runtime rate and the
 	  feature is global to all capture streams while enabled.
 
-	  CAM_CTRL / CAM_STATUS (op 16/18) add a read-only diagnostic hook in
+	  CAM_CTRL / CAM_STATUS (op 16/18) add a diagnostic hook in
 	  vb2_core_dqbuf(): mtk-cam (P1) and imgsys (P2) camera queues are
 	  identified by their vb2 ops/mem_ops and every vb2 queue is recorded
 	  (up to 32; unidentified queues are named by their ops symbol), while
 	  dqbuf counters, active_fmt and buffer vaddr are sampled.  CAM_FEED
-	  (op 17) is currently a bounded write probe (ARM/OFF) used to verify
-	  which P1 queue feeds the app preview; the preview-substitution phase
-	  will extend it.
+	  (op 17) provides a bounded write probe (ARM) and live frame
+	  replacement (LIVE); CAM_FRAME (op 19) uploads one raw plane0 image
+	  and CAM_TARGET (op 20) reports the target queue's active_fmt so the
+	  app can scale and pack frames for the running device/ROM.
 	  Requires VIDEOBUF2_CORE=y (the videobuf2 core must be built into the
 	  same Image so the hook links without module dependencies).
 

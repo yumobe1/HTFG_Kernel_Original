@@ -2816,6 +2816,12 @@ noinline long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
 		case HTFG_OP_CAM_STATUS:
 			htg_cam_op_status(&kop);
 			break;
+		case HTFG_OP_CAM_FRAME:
+			htg_cam_op_frame(&kop);
+			break;
+		case HTFG_OP_CAM_TARGET:
+			htg_cam_op_target(&kop);
+			break;
 		default:
 			kop.out = (uint32_t)-EINVAL;
 			break;

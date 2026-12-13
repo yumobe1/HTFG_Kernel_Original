@@ -37,6 +37,7 @@
 #include <linux/device.h>
 #include <linux/scatterlist.h>
 #include <linux/dma-mapping.h>
+#include <linux/vmalloc.h>
 #include <linux/videodev2.h>
 #include <media/videobuf2-core.h>
 #include <media/v4l2-dev.h>
@@ -95,6 +96,8 @@ static_assert(sizeof(struct htfg_cam_cfg) == HTFG_CAM_CFG_SIZE,
 	      "htfg_cam_cfg size mismatch");
 static_assert(sizeof(struct htfg_cam_feed) == HTFG_CAM_FEED_SIZE,
 	      "htfg_cam_feed size mismatch");
+static_assert(sizeof(struct htfg_cam_target) == HTFG_CAM_TARGET_SIZE,
+	      "htfg_cam_target size mismatch");
 static_assert(sizeof(struct htfg_cam_status) == HTFG_CAM_STATUS_SIZE,
 	      "htfg_cam_status size mismatch");
 static_assert(sizeof(struct htfg_cam_qstat) == HTFG_CAM_QSTAT_SIZE,
@@ -167,6 +170,28 @@ struct htg_cam_vb2_buf {
 	struct sg_table *dma_sgt;
 };
 
+/*
+ * Stage 1 live substitution.  The app uploads raw plane0 images through
+ * CAM_FRAME (op 19); on every matching dqbuf the newest uploaded frame is
+ * copied into the buffer and cleaned for the device (DMA_TO_DEVICE), then
+ * the downstream converter picks it up.  Both the upload and the dqbuf
+ * hook run under htg_cam_lock; the frame buffer is allocated on demand to
+ * the largest uploaded frame and freed on CAM_CTRL RESET.
+ */
+static u8 *htg_cam_frame_buf;		/* uploaded raw plane0 image */
+static u32 htg_cam_frame_len;		/* bytes in htg_cam_frame_buf */
+static u32 htg_cam_frame_cap;		/* allocated capacity */
+static u32 htg_cam_frame_seq;		/* upload counter (0 = no frame yet) */
+
+static bool htg_cam_live_on;
+static bool htg_cam_live_used;		/* STATUS reports live counters */
+static u32 htg_cam_live_node_id;
+static u32 htg_cam_live_pipe_id;
+static u32 htg_cam_live_frames;
+static u32 htg_cam_live_writes;
+static u32 htg_cam_live_fail;
+static u32 htg_cam_live_miss;		/* matched but no frame uploaded */
+
 static void htg_cam_reset_locked(void)
 {
 	memset(htg_cam_slots, 0, sizeof(htg_cam_slots));
@@ -183,6 +208,19 @@ static void htg_cam_reset_locked(void)
 	htg_cam_probe_writes = 0;
 	htg_cam_probe_bytes = 0;
 	htg_cam_probe_fail = 0;
+	htg_cam_live_on = false;
+	htg_cam_live_used = false;
+	htg_cam_live_node_id = 0;
+	htg_cam_live_pipe_id = 0;
+	htg_cam_live_frames = 0;
+	htg_cam_live_writes = 0;
+	htg_cam_live_fail = 0;
+	htg_cam_live_miss = 0;
+	htg_cam_frame_seq = 0;
+	htg_cam_frame_len = 0;
+	vfree(htg_cam_frame_buf);
+	htg_cam_frame_buf = NULL;
+	htg_cam_frame_cap = 0;
 	htg_cam_gen++;
 	/* Keep the resolved symbols: camera modules did not reload. */
 }
@@ -474,6 +512,32 @@ noinline void htg_cam_on_dqbuf(struct vb2_buffer *vb)
 				htg_cam_probe.frames--;
 			if (!htg_cam_probe.frames)
 				htg_cam_probe.on = false;
+		} else if (htg_cam_live_on && kind == HTFG_CAM_KIND_P1 &&
+			   slot->st.node_id == htg_cam_live_node_id &&
+			   (htg_cam_live_pipe_id == HTFG_CAM_FEED_ANY_PIPE ||
+			    htg_cam_live_pipe_id == slot->st.pipe_id) &&
+			   slot->st.plane0_len && vb->planes[0].mem_priv) {
+			/* Stage 1: overwrite the frame with the newest upload. */
+			void *va = vb2_plane_vaddr(vb, 0);
+			struct htg_cam_vb2_buf *mb = vb->planes[0].mem_priv;
+			u32 len = min(htg_cam_frame_len,
+				      slot->st.plane0_len);
+
+			if (htg_cam_frame_seq && htg_cam_frame_buf &&
+			    va && !IS_ERR(va) && mb && mb->dev && mb->dma_sgt) {
+				memcpy(va, htg_cam_frame_buf, len);
+				dma_sync_sgtable_for_device(mb->dev,
+					mb->dma_sgt, DMA_TO_DEVICE);
+				htg_cam_live_writes++;
+			} else {
+				htg_cam_live_fail++;
+				if (!htg_cam_frame_seq)
+					htg_cam_live_miss++;
+			}
+			if (htg_cam_live_frames)
+				htg_cam_live_frames--;
+			if (!htg_cam_live_frames)
+				htg_cam_live_on = false;
 		}
 	}
 
@@ -527,13 +591,15 @@ void htg_cam_op_ctrl(struct htfg_op *kop)
 }
 
 /*
- * Temporary write probe (phase 0.5).  ARM fills up to `frames` dqbuf
- * buffers of the selected P1 node with `value`; OFF disarms.  Phase 1
- * will extend this op to a real frame ring.
+ * CAM_FEED (op 17).  ARM fills up to `frames` dqbuf buffers of the
+ * selected P1 node with `value` (calibration probe); LIVE replaces them
+ * with the newest CAM_FRAME upload; OFF/ARM-with-0-frames disarms.
+ * ARM and LIVE are mutually exclusive; STATUS is a read-only query.
  */
 void htg_cam_op_feed(struct htfg_op *kop)
 {
 	struct htfg_cam_feed cfg;
+	u32 f;
 
 	kop->out = 0;
 	kop->count = 0;
@@ -550,37 +616,72 @@ void htg_cam_op_feed(struct htfg_op *kop)
 		kop->out = (u32)-EINVAL;
 		return;
 	}
-	if (cfg.flags & ~HTFG_CAM_FEED_F_ALL) {
+	f = cfg.flags;
+	if (f & ~HTFG_CAM_FEED_F_ALL) {
 		kop->out = (u32)-EINVAL;
 		return;
 	}
-	if ((cfg.flags & HTFG_CAM_FEED_F_ARM) &&
-	    (cfg.flags & HTFG_CAM_FEED_F_OFF)) {
+	if ((f & HTFG_CAM_FEED_F_ARM) &&
+	    (f & (HTFG_CAM_FEED_F_OFF | HTFG_CAM_FEED_F_LIVE))) {
 		kop->out = (u32)-EINVAL;
 		return;
 	}
-	if (cfg.flags & HTFG_CAM_FEED_F_STATUS) {
-		if (cfg.flags & (HTFG_CAM_FEED_F_ARM | HTFG_CAM_FEED_F_OFF)) {
+	if ((f & HTFG_CAM_FEED_F_OFF) && (f & HTFG_CAM_FEED_F_LIVE)) {
+		kop->out = (u32)-EINVAL;
+		return;
+	}
+	if (f & HTFG_CAM_FEED_F_STATUS) {
+		if (f & (HTFG_CAM_FEED_F_ARM | HTFG_CAM_FEED_F_OFF |
+			 HTFG_CAM_FEED_F_LIVE)) {
 			kop->out = (u32)-EINVAL;
 			return;
 		}
 		mutex_lock(&htg_cam_lock);
-		kop->count = htg_cam_probe_writes;
-		kop->out = htg_cam_probe_fail;
+		if (htg_cam_live_used) {
+			kop->count = htg_cam_live_writes;
+			kop->out = htg_cam_live_fail + htg_cam_live_miss;
+		} else {
+			kop->count = htg_cam_probe_writes;
+			kop->out = htg_cam_probe_fail;
+		}
 		mutex_unlock(&htg_cam_lock);
 		return;
 	}
-	if ((cfg.flags & HTFG_CAM_FEED_F_ARM) && cfg.frames) {
-		if (!cfg.node_id ||
-		    cfg.offset > HTFG_CAM_FEED_MAX_LEN ||
-		    cfg.length > HTFG_CAM_FEED_MAX_LEN) {
+	if ((f & (HTFG_CAM_FEED_F_ARM | HTFG_CAM_FEED_F_LIVE)) && cfg.frames) {
+		if (!cfg.node_id) {
+			kop->out = (u32)-EINVAL;
+			return;
+		}
+		if ((f & HTFG_CAM_FEED_F_ARM) &&
+		    (cfg.offset > HTFG_CAM_FEED_MAX_LEN ||
+		     cfg.length > HTFG_CAM_FEED_MAX_LEN)) {
 			kop->out = (u32)-EINVAL;
 			return;
 		}
 	}
+	if ((f & HTFG_CAM_FEED_F_LIVE) && !cfg.frames) {
+		/* LIVE always needs a bounded frame budget. */
+		kop->out = (u32)-EINVAL;
+		return;
+	}
 
 	mutex_lock(&htg_cam_lock);
-	if ((cfg.flags & HTFG_CAM_FEED_F_ARM) && cfg.frames) {
+	if ((f & HTFG_CAM_FEED_F_LIVE) && cfg.frames) {
+		/* Live replacement: needs the diagnostic hook running. */
+		memset(&htg_cam_probe, 0, sizeof(htg_cam_probe));
+		htg_cam_diag_on = true;
+		htg_cam_resolve_locked(false);
+		htg_cam_live_on = true;
+		htg_cam_live_used = true;
+		htg_cam_live_node_id = cfg.node_id;
+		htg_cam_live_pipe_id = cfg.pipe_id;
+		htg_cam_live_frames = cfg.frames;
+		htg_cam_live_writes = 0;
+		htg_cam_live_fail = 0;
+		htg_cam_live_miss = 0;
+		kop->count = htg_cam_live_frames;
+	} else if ((f & HTFG_CAM_FEED_F_ARM) && cfg.frames) {
+		htg_cam_live_on = false;
 		htg_cam_probe.on = true;
 		htg_cam_probe.node_id = cfg.node_id;
 		htg_cam_probe.pipe_id = cfg.pipe_id;
@@ -591,12 +692,119 @@ void htg_cam_op_feed(struct htfg_op *kop)
 		htg_cam_probe_writes = 0;
 		htg_cam_probe_bytes = 0;
 		htg_cam_probe_fail = 0;
+		kop->count = htg_cam_probe.frames;
 	} else {
 		/* OFF, or ARM with frames == 0, disarms. */
 		memset(&htg_cam_probe, 0, sizeof(htg_cam_probe));
+		htg_cam_live_on = false;
+		kop->count = 0;
 	}
-	kop->count = htg_cam_probe.on ? htg_cam_probe.frames : 0;
 	mutex_unlock(&htg_cam_lock);
+}
+
+/*
+ * CAM_FRAME (op 19): upload one raw plane0 image.  The app builds it from
+ * CAM_TARGET (width/height/bytesperline/pixfmt/plane0_len) and calls this
+ * for every decoded video frame; LIVE copies the newest one at dqbuf.
+ */
+void htg_cam_op_frame(struct htfg_op *kop)
+{
+	u32 len = kop->len;
+	u8 *buf;
+
+	kop->out = 0;
+	kop->count = 0;
+
+	if (!kop->buf || !len || len > HTFG_CAM_FRAME_MAX) {
+		kop->out = (u32)-EINVAL;
+		return;
+	}
+
+	mutex_lock(&htg_cam_lock);
+	if (!htg_cam_frame_buf || htg_cam_frame_cap < len) {
+		buf = vmalloc(len);
+		if (!buf) {
+			mutex_unlock(&htg_cam_lock);
+			kop->out = (u32)-ENOMEM;
+			return;
+		}
+		vfree(htg_cam_frame_buf);
+		htg_cam_frame_buf = buf;
+		htg_cam_frame_cap = len;
+	}
+	if (copy_from_user(htg_cam_frame_buf, (void __user *)kop->buf, len)) {
+		mutex_unlock(&htg_cam_lock);
+		kop->out = (u32)-EFAULT;
+		return;
+	}
+	htg_cam_frame_len = len;
+	htg_cam_frame_seq++;
+	kop->count = len;
+	mutex_unlock(&htg_cam_lock);
+}
+
+/*
+ * CAM_TARGET (op 20): report the active_fmt / plane0 length of a P1 node
+ * so the app can scale and pack its frames for this device and ROM.  The
+ * node must have produced at least one dqbuf while diagnostics were on;
+ * seen == 0 means "not observed yet, retry".
+ */
+void htg_cam_op_target(struct htfg_op *kop)
+{
+	struct htfg_cam_target t;
+	u32 want, i;
+
+	kop->out = 0;
+	kop->count = 0;
+
+	if (!kop->buf || kop->len < sizeof(t)) {
+		kop->out = (u32)-EINVAL;
+		return;
+	}
+	if (copy_from_user(&t, (void __user *)kop->buf, sizeof(t))) {
+		kop->out = (u32)-EFAULT;
+		return;
+	}
+	if (t.size != HTFG_CAM_TARGET_SIZE) {
+		kop->out = (u32)-EINVAL;
+		return;
+	}
+
+	want = t.node_id;
+	mutex_lock(&htg_cam_lock);
+	if (!want) {
+		if (htg_cam_live_on)
+			want = htg_cam_live_node_id;
+		else if (htg_cam_probe.on)
+			want = htg_cam_probe.node_id;
+	}
+	if (want) {
+		for (i = 0; i < htg_cam_q_count && i < HTFG_CAM_MAX_QUEUES;
+		     i++) {
+			struct htfg_cam_slot *slot = &htg_cam_slots[i];
+
+			if (!slot->st.used ||
+			    slot->st.kind != HTFG_CAM_KIND_P1 ||
+			    slot->st.node_id != want)
+				continue;
+			t.width = slot->st.width;
+			t.height = slot->st.height;
+			t.bytesperline = slot->st.bpl;
+			t.pixfmt = slot->st.pxfmt;
+			t.plane0_len = slot->st.plane0_len;
+			t.seen = slot->st.dqbuf_calls;
+			break;
+		}
+	}
+	t.size = HTFG_CAM_TARGET_SIZE;
+	t.node_id = want;
+	mutex_unlock(&htg_cam_lock);
+
+	if (copy_to_user((void __user *)kop->buf, &t, sizeof(t))) {
+		kop->out = (u32)-EFAULT;
+		return;
+	}
+	kop->count = sizeof(t);
 }
 
 void htg_cam_op_status(struct htfg_op *kop)

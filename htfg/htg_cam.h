@@ -15,5 +15,7 @@ struct htfg_op;
 void htg_cam_op_ctrl(struct htfg_op *kop);
 void htg_cam_op_feed(struct htfg_op *kop);
 void htg_cam_op_status(struct htfg_op *kop);
+void htg_cam_op_frame(struct htfg_op *kop);
+void htg_cam_op_target(struct htfg_op *kop);
 
 #endif /* _HTG_CAM_H */
