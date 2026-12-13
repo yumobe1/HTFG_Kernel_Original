@@ -781,7 +781,7 @@ void htg_cam_op_target(struct htfg_op *kop)
 	if (want) {
 		for (i = 0; i < htg_cam_q_count && i < HTFG_CAM_MAX_QUEUES;
 		     i++) {
-			struct htfg_cam_slot *slot = &htg_cam_slots[i];
+			struct htg_cam_slot *slot = &htg_cam_slots[i];
 
 			if (!slot->st.used ||
 			    slot->st.kind != HTFG_CAM_KIND_P1 ||
