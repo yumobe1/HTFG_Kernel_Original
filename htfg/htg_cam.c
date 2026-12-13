@@ -9,9 +9,11 @@
  * VIDIOC_DQBUF passes here after the ISP DMA has completed, after the
  * buf_finish/cache sync and before userspace can read the buffer.
  *
- * Phase 0 is read-only: it identifies the camera queues, counts dqbuf
- * calls and samples the node active_fmt plus the buffer vaddr.  It never
- * modifies a camera frame.
+ * Phase 0 diagnostics are read-only: they identify the camera queues,
+ * count dqbuf calls and sample the node active_fmt plus the buffer vaddr.
+ * The optional CAM_FEED probe (op 17) is the only writer: when armed it
+ * fills a bounded range of the selected P1 frame and cleans the cache for
+ * the device; it disarms itself after the configured frame count.
  *
  * Zero printk / zero new files, devices, proc or sysfs entries.  The
  * hook runs in process context (dqbuf); when diagnostics are off it is a
@@ -32,6 +34,9 @@
 #include <linux/compiler.h>
 #include <linux/build_bug.h>
 #include <linux/kallsyms.h>
+#include <linux/device.h>
+#include <linux/scatterlist.h>
+#include <linux/dma-mapping.h>
 #include <linux/videodev2.h>
 #include <media/videobuf2-core.h>
 #include <media/v4l2-dev.h>
@@ -142,6 +147,25 @@ static struct htg_cam_probe htg_cam_probe;
 static u32 htg_cam_probe_writes;
 static u32 htg_cam_probe_bytes;
 static u32 htg_cam_probe_fail;
+
+/*
+ * Prefix of struct mtk_cam_vb2_buf (pinned source
+ * drivers/media/platform/mtk-isp/camsys/isp7_1/cam/mtk_cam_vb2-dma-contig.c).
+ * The probe needs dev + dma_sgt to clean the CPU cache for the device
+ * explicitly: q->mem_ops->prepare() syncs with the buffer's own dma_dir,
+ * which is DMA_FROM_DEVICE on a capture queue (invalidate), and that would
+ * discard the bytes the probe just wrote.
+ */
+struct htg_cam_vb2_buf {
+	struct device *dev;
+	void *vaddr;
+	unsigned long size;
+	void *cookie;
+	dma_addr_t dma_addr;
+	unsigned long attrs;
+	enum dma_data_direction dma_dir;
+	struct sg_table *dma_sgt;
+};
 
 static void htg_cam_reset_locked(void)
 {
@@ -422,15 +446,27 @@ noinline void htg_cam_on_dqbuf(struct vb2_buffer *vb)
 			u32 len = htg_cam_probe.length;
 
 			if (va && !IS_ERR(va) && off < slot->st.plane0_len) {
+				struct htg_cam_vb2_buf *mb =
+					vb->planes[0].mem_priv;
+
 				if (!len || len > slot->st.plane0_len - off)
 					len = slot->st.plane0_len - off;
 				memset((u8 *)va + off, htg_cam_probe.value, len);
-				/* Flush our CPU writes for the downstream device. */
-				if (q->mem_ops && q->mem_ops->prepare)
-					q->mem_ops->prepare(
-						vb->planes[0].mem_priv);
-				htg_cam_probe_writes++;
-				htg_cam_probe_bytes += len;
+				/*
+				 * Flush our CPU writes for the downstream
+				 * device.  DMA_TO_DEVICE is a clean; the
+				 * memops' prepare() would use the buffer's
+				 * own dma_dir (DMA_FROM_DEVICE on a capture
+				 * queue), i.e. invalidate and drop the data.
+				 */
+				if (mb && mb->dev && mb->dma_sgt) {
+					dma_sync_sgtable_for_device(mb->dev,
+						mb->dma_sgt, DMA_TO_DEVICE);
+					htg_cam_probe_writes++;
+					htg_cam_probe_bytes += len;
+				} else {
+					htg_cam_probe_fail++;
+				}
 			} else {
 				htg_cam_probe_fail++;
 			}
@@ -521,6 +557,17 @@ void htg_cam_op_feed(struct htfg_op *kop)
 	if ((cfg.flags & HTFG_CAM_FEED_F_ARM) &&
 	    (cfg.flags & HTFG_CAM_FEED_F_OFF)) {
 		kop->out = (u32)-EINVAL;
+		return;
+	}
+	if (cfg.flags & HTFG_CAM_FEED_F_STATUS) {
+		if (cfg.flags & (HTFG_CAM_FEED_F_ARM | HTFG_CAM_FEED_F_OFF)) {
+			kop->out = (u32)-EINVAL;
+			return;
+		}
+		mutex_lock(&htg_cam_lock);
+		kop->count = htg_cam_probe_writes;
+		kop->out = htg_cam_probe_fail;
+		mutex_unlock(&htg_cam_lock);
 		return;
 	}
 	if ((cfg.flags & HTFG_CAM_FEED_F_ARM) && cfg.frames) {

@@ -63,11 +63,12 @@ struct htfg_cam_cfg {   /* 8 字节 */
 ```c
 #define HTFG_CAM_FEED_F_ARM     (1u << 0)
 #define HTFG_CAM_FEED_F_OFF     (1u << 1)
+#define HTFG_CAM_FEED_F_STATUS  (1u << 2)
 #define HTFG_CAM_FEED_ANY_PIPE  0xffffffffu
 
 struct htfg_cam_feed {   /* 32 字节 */
 	uint32_t size;      /* 0  必须 = 32 */
-	uint32_t flags;     /* 4  ARM / OFF */
+	uint32_t flags;     /* 4  ARM / OFF / STATUS */
 	uint32_t node_id;   /* 8  目标 P1 uid.id（如 yuvo-1 = 9） */
 	uint32_t frames;    /* 12 要填充的 dqbuf 帧数；0 = 撤防 */
 	uint32_t offset;    /* 16 plane0 内偏移 */
@@ -78,8 +79,9 @@ struct htfg_cam_feed {   /* 32 字节 */
 ```
 
 - `ARM`：布防；命中 `kind=P1` 且 `node_id`/`pipe_id` 匹配的 dqbuf 时，把 `value` 填充到 `offset/length` 范围；
-- 写后调用 `q->mem_ops->prepare()`（`dma_sync_sgtable_for_device`）把 CPU 写入 flush 给下游设备；
+- 写后用 `dma_sync_sgtable_for_device(..., DMA_TO_DEVICE)`（clean）flush 给下游设备。**不要用 `q->mem_ops->prepare()`**：capture 队列的 `dma_dir = DMA_FROM_DEVICE`，`prepare()` 走 `__dma_inv_area`（invalidate），会把刚写入的脏行直接丢弃（2026-12-13 真机实证）；
 - `OFF` 或 `frames=0`：撤防；`CAM_CTRL RESET` 也会撤防；`offset/length` 上限 16 MB；帧数用完自动撤防；
+- `STATUS`：只读查询，不改状态；出 `count` = 已写次数、`out` = 失败次数（>0 说明命中但 flush 前置条件不满足）；
 - 用途：验证某个 P1 队列是否是 App 预览的上游；阶段 1 会把这个 op 扩展为真正的帧 ring。
 
 ### op 18 `HTFG_OP_CAM_STATUS`
@@ -190,7 +192,7 @@ struct htfg_cam_feed {   /* 32 字节 */
 2. 构建安装 MyApplication，首次打开诊断页时授予相机权限；
 3. 后摄 8s、前摄 8s，各保存一份 JSON；
 4. **全流诊断模式**：点「重置并开启诊断」→ 退出诊断页 → 用系统相机/目标 App 依次做**预览、录像、拍照** → 回到诊断页点「读取状态并保存」。用于记录所有出现的 P1/P2 队列，判断“仅预览”是否覆盖目标场景。
-5. **写探针（2026-12-13 起）**：后摄预览运行中点「探针 yuvo-1(9)」（自动模式：`--ei probe_id 9 --ei probe_frames 200 --ei probe_value 64 --ei probe_delay_ms 3000`），观察页面 Y 预览是否变均匀、logcat `CamDiag` 的 `ystd` 是否明显下降；若不变再试「探针 yuvo-2(10)」。
+5. **写探针（2026-12-13 起）**：后摄预览运行中点「探针 yuvo-1(9)」（自动模式：`--ei probe_id 9 --ei probe_frames 200 --ei probe_value 64 --ei probe_delay_ms 3000`），观察页面 Y 预览是否变均匀、logcat `CamDiag` 的 `ystd` 是否明显下降；若不变再试「探针 yuvo-2(10)」。预览结束后 `readAndSave` 会打印 `probe writes=N fail=M`：`writes>0` 证明探针确实执行了填充与 clean；`writes=0` 表示没有任何 dqbuf 命中（节点号/类型不符或诊断未开）。
 
 判据：
 
@@ -261,6 +263,8 @@ v2 真机结论修订了原覆盖点：App 的 1920×1080 ImageReader buffer 不
   - 前摄 8s：`total=cam=1755`、`identP1=7`、`identP2=1`、`ovf=0`；yuvo-1 1920×1444 `12AP`、yuvo-2 960×722 `12CP`、NV12 640×482；P2/`mtk_aie` 同上；
   - 页面再次确认 App 的 ImageReader 为 1920×1080；两次运行都**没有 ~3.1MB 的 buffer**，且 `total == cam` → App buffer 不经过任何 vb2 dqbuf。
 - **写探针（2026-12-13 实现，待真机）**：`CAM_FEED` ARM/OFF（32 字节 cfg）；命中 `kind=P1` 且 `node_id/pipe_id` 匹配的 dqbuf 后填充 `value` 并调用 `mem_ops->prepare()` flush；`CameraDiagActivity` 增加实时 Y 预览、`ymean/ystd` 日志、按钮「探针 yuvo-1(9)/yuvo-2(10)/停止探针」与自动参数（`probe_id/probe_frames/probe_value/probe_delay_ms/probe_len`）。待用户重编内核 + MyApplication 后执行 §6 第 5 步。
+- **写探针第 1 次真机（2026-12-13）**：首次刷入的内核是旧构建（CAM_FEED 提交只在本地、未推送），布防返回 `-22`（`-EINVAL`，op 17 占位）。推送 `e597b98` 重新云构建后再测。
+- **写探针第 2 次真机（2026-12-13，新内核）**：布防成功（`auto probe node=9 frames=200 remaining=200`），yuvo-1 全程 dq=493；但 App 预览 `ymean/ystd` 完全不变（9.6/3.8 → 7.3/3.5）。根因 = §11.2 第 5 条：`prepare()` 以 `DMA_FROM_DEVICE` invalidate，把探针写入丢弃。修复：改用显式 `dma_sync_sgtable_for_device(..., DMA_TO_DEVICE)`（clean），并新增 `CAM_FEED_F_STATUS` 只读查询（`count`=写次数、`out`=失败数）。待重编内核复测。
 
 ## 11. v2 路径分析（2026-12-13）
 
@@ -281,12 +285,12 @@ v2 真机结论修订了原覆盖点：App 的 1920×1080 ImageReader buffer 不
 2. **队列名被 16 字节截断，需按 `node_id` 区分。** `mtk-cam raw-0 y` 实为 `yuvo-1/yuvo-2`（id 9/10），`d`=`drzs4no-1`（id 17），`r`=`rzh1n2to-1`（id 19）；与 `mtk_cam-raw.c` 的 `capture_queues[]` 顺序一致。
 3. **fourcc 定义（pinned 源码 `mtk_camera-videodev2.h`）**：`12AP`=`V4L2_PIX_FMT_MTISP_NV12_10P`（10-bit packed）、`12CP`=`V4L2_PIX_FMT_MTISP_NV12_12P`、`12AF`=`V4L2_PIX_FMT_MTISP_NV12_10_UFBC`（UFBC 压缩）。P1 的 yuvo-1 输出 stride=2400（=1920×10/8），与 10-bit packed 一致。
 4. **imgsys 的 vb2 队列只是描述符包。** `platforms/isp71/mtk_imgsys_v4l2_vnode.h`：`Single Device` 节点 `buf_type=VIDEO_OUTPUT_MPLANE`、`vb2_ops=mtk_imgsys_vb2_video_ops`，buffer 为 `singlenode_desc` 描述符；真正的图像地址在 frameparam/descriptor 里，由硬件直接读写，不经过 vb2。这解释了 238544 字节的 P2 队列与缺失的 App buffer。
-5. **cache 语义**：`mtk_cam_vb2-dma-contig.c` 的 `mem_ops->prepare`=`dma_sync_sgtable_for_device`、`finish`=`dma_sync_sgtable_for_cpu`。若在 dqbuf 钩子写 yuvo buffer，必须再调用 `prepare()`，否则下游（imgsys/GPU）可能读到旧数据。
+5. **cache 语义（2026-12-13 真机实证修正）**：`mtk_cam_vb2-dma-contig.c` 的 `mem_ops->prepare`=`dma_sync_sgtable_for_device(buf->dev, sgt, buf->dma_dir)`。capture 队列 `q->bidirectional=0` → `q->dma_dir = DMA_FROM_DEVICE`（vb2 core `vb2_queue_init`），arm64 `__dma_map_area(FROM)`=`__dma_inv_area`（invalidate）→ **`prepare()` 会丢弃 CPU 刚写入的脏行**。dqbuf 钩子写完 yuvo buffer 后必须显式 `dma_sync_sgtable_for_device(..., DMA_TO_DEVICE)`（clean）；需要的 `dev/dma_sgt` 在 `struct mtk_cam_vb2_buf`（私有布局按 pinned 源码镜像，dev@0x00、dma_sgt@0x38）。
 6. **`mtk_aie_vb2_ops` 不是显示流**：两路队列分别是 640×480 YUV 输出与 MMAP meta，属于 AI 分析链路。
 
 ### 11.3 推断（待写探针证实）
 
 - App 预览的上游几乎只能是 **yuvo-1**：它是唯一 ≥1080p 的 YUV 输出；HAL 读取后经 imgsys/GPU 裁剪 1920×1440 → 1920×1080 并转成 8-bit YUV420。
-- 因此阶段 1 的覆盖点应为 **yuvo-1 的 dqbuf**，写入 10-bit packed NV12（1920×1440、stride 2400），并在写后 `mem_ops->prepare()` flush；下游转换链会把替换内容带到 App。
-- 写探针（2026-12-13 已实现，待真机验证）：`CAM_FEED` 临时探针参数（节点号 9、帧数 N、填充值），在 yuvo-1 dqbuf 写入固定灰度并 flush；`CameraDiagActivity` 增加实时 Y 预览与 `ymean/ystd` 日志，画面变均匀/ystd 下降即证实上游关系。
+- 因此阶段 1 的覆盖点应为 **yuvo-1 的 dqbuf**，写入 10-bit packed NV12（1920×1440、stride 2400），写后用 `DMA_TO_DEVICE` clean flush（不是 `mem_ops->prepare()`）；下游转换链会把替换内容带到 App。
+- 写探针（2026-12-13 已实现）：`CAM_FEED` 临时探针参数（节点号 9、帧数 N、填充值），在 yuvo-1 dqbuf 写入固定灰度并 clean flush；`CameraDiagActivity` 增加实时 Y 预览与 `ymean/ystd` 日志，画面变均匀/ystd 下降即证实上游关系。
 - 未知点：10-bit packed 的具体打包顺序（4 像素/5 字节或 16-bit 容器高位对齐）、HAL 是否对 yuvo-1 做 CPU/GPU/imgsys 读取、以及替换后 UV 平面与 3A 的兼容性。写探针会同时回答前两项中的读取路径问题。
