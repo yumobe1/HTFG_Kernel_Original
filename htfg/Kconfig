@@ -61,7 +61,9 @@ config HTFG
 	  identified by their vb2 ops/mem_ops and every vb2 queue is recorded
 	  (up to 32; unidentified queues are named by their ops symbol), while
 	  dqbuf counters, active_fmt and buffer vaddr are sampled.  CAM_FEED
-	  (op 17) is reserved for the follow-up preview-substitution phase.
+	  (op 17) is currently a bounded write probe (ARM/OFF) used to verify
+	  which P1 queue feeds the app preview; the preview-substitution phase
+	  will extend it.
 	  Requires VIDEOBUF2_CORE=y (the videobuf2 core must be built into the
 	  same Image so the hook links without module dependencies).
 

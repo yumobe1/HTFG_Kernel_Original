@@ -56,9 +56,31 @@ struct htfg_cam_cfg {   /* 8 字节 */
 - `DIAG_ON` 会强制重新解析一次模块符号（绕过 1 秒节流）；
 - 出 `count` = 当前诊断是否开启（1/0）；不带任何 flag 时等价于查询。
 
-### op 17 `HTFG_OP_CAM_FEED`
+### op 17 `HTFG_OP_CAM_FEED`（临时写探针，2026-12-13）
 
-阶段 0 **未实现，固定返回 `-EINVAL`**；预留给阶段 1 的帧上传（帧头 + NV12 数据）。
+`buf` 指向 32 字节 `struct htfg_cam_feed`，`len >= 32`；出 `count` = 剩余帧数（0 = 未布防）。
+
+```c
+#define HTFG_CAM_FEED_F_ARM     (1u << 0)
+#define HTFG_CAM_FEED_F_OFF     (1u << 1)
+#define HTFG_CAM_FEED_ANY_PIPE  0xffffffffu
+
+struct htfg_cam_feed {   /* 32 字节 */
+	uint32_t size;      /* 0  必须 = 32 */
+	uint32_t flags;     /* 4  ARM / OFF */
+	uint32_t node_id;   /* 8  目标 P1 uid.id（如 yuvo-1 = 9） */
+	uint32_t frames;    /* 12 要填充的 dqbuf 帧数；0 = 撤防 */
+	uint32_t offset;    /* 16 plane0 内偏移 */
+	uint32_t length;    /* 20 填充字节数；0 = 到 plane0 末尾 */
+	uint32_t value;     /* 24 填充值（低 8 位） */
+	uint32_t pipe_id;   /* 28 0xffffffff = 任意 */
+};
+```
+
+- `ARM`：布防；命中 `kind=P1` 且 `node_id`/`pipe_id` 匹配的 dqbuf 时，把 `value` 填充到 `offset/length` 范围；
+- 写后调用 `q->mem_ops->prepare()`（`dma_sync_sgtable_for_device`）把 CPU 写入 flush 给下游设备；
+- `OFF` 或 `frames=0`：撤防；`CAM_CTRL RESET` 也会撤防；`offset/length` 上限 16 MB；帧数用完自动撤防；
+- 用途：验证某个 P1 队列是否是 App 预览的上游；阶段 1 会把这个 op 扩展为真正的帧 ring。
 
 ### op 18 `HTFG_OP_CAM_STATUS`
 
@@ -168,6 +190,7 @@ struct htfg_cam_cfg {   /* 8 字节 */
 2. 构建安装 MyApplication，首次打开诊断页时授予相机权限；
 3. 后摄 8s、前摄 8s，各保存一份 JSON；
 4. **全流诊断模式**：点「重置并开启诊断」→ 退出诊断页 → 用系统相机/目标 App 依次做**预览、录像、拍照** → 回到诊断页点「读取状态并保存」。用于记录所有出现的 P1/P2 队列，判断“仅预览”是否覆盖目标场景。
+5. **写探针（2026-12-13 起）**：后摄预览运行中点「探针 yuvo-1(9)」（自动模式：`--ei probe_id 9 --ei probe_frames 200 --ei probe_value 64 --ei probe_delay_ms 3000`），观察页面 Y 预览是否变均匀、logcat `CamDiag` 的 `ystd` 是否明显下降；若不变再试「探针 yuvo-2(10)」。
 
 判据：
 
@@ -196,21 +219,30 @@ struct htfg_cam_cfg {   /* 8 字节 */
 | `slot_overflow>0` | 活动队列超过 32 个 | 再扩 `HTFG_CAM_MAX_QUEUES`，或按 `kind/type` 过滤无关队列 |
 | 只有 `kind=0` 队列的 buffer 大小匹配 App 流 | App 流走非 P1/P2 的 vb2 队列 | 按 `name` 的 `q->ops` 符号扩展识别与覆盖点 |
 
-## 8. 阶段 1（PoC 通过后）：仅预览替换
+## 8. 阶段 1（PoC 通过后）：仅预览替换（2026-12-13 修订）
 
-首期范围（2026-12-12 已确认）：**仅预览流、1080p 上限、前后摄共用一个数据源**。
+首期范围不变：**仅预览流、1080p 上限、前后摄共用一个数据源**。
 
-- ABI：`CAM_CTRL` 增加 ENABLE/LOOP/timeout/源宽高格式；`CAM_FEED`（op 17）上传帧头 + NV12 数据，最多 4 帧 ring（1080p 约 3MB/帧，共约 12MB）；
-- 内核：dqbuf 时识别 P1 capture 图像队列，`active_fmt` 为 NV12/NV21 且目标 ≤1080p 时取最新完整帧，按 `bytesperline` 逐行写入 vaddr；RAW/UFBC/meta/输出节点跳过并计数；写失败只计错误、不影响 dqbuf 原流程；
-- 客户端（UI_Fetch_KM）：`HT_CamSubstitute`（prctl/mmap）、`VideoFrameFeeder`（MediaCodec 循环解码视频 → ImageReader `YUV_420_888` → NV12 → `CAM_FEED`）、`CameraSubstituteActivity`（选视频/开关/状态）；
-- 验证矩阵：预览画面为视频内容；前后摄共用源；关闭恢复真实画面；开关热切换；≤1080p30 性能；回归拉帧/触摸/麦克风；dmesg/proc 无新增痕迹。
+v2 真机结论修订了原覆盖点：App 的 1920×1080 ImageReader buffer 不在任何 vb2 队列中（imgsys 用描述符包直接驱动硬件写 App 的 dma-buf），原“在 App buffer 的 vb2 dqbuf 上覆盖”不可行。新的候选覆盖点是 **P1 yuvo-1 队列（`node_id=9`）**：
+
+- 后摄：1920×1440、`V4L2_PIX_FMT_MTISP_NV12_10P`（fourcc `12AP`）、bytesperline=2400、plane0_len≈5.19 MB；
+- 前摄：1920×1444、同为 `12AP`；
+- 这是唯一宽高都 ≥1080p 的 P1 图像输出，HAL 从它裁剪/转换出 App 的 1920×1080 YUV。
+
+阶段 1 实现要点（先做写探针验证，再全量实施）：
+
+- ABI：`CAM_CTRL` 增加 ENABLE/LOOP/timeout、目标节点（默认 yuvo-1）、源宽高；`CAM_FEED` 上传 **10-bit packed NV12** 帧（1920×1440，stride 2400；打包细节按 `mtk_format_info` 的 bpp 与真机行为确认）；
+- 内核：在 yuvo-1 的 dqbuf 点、cache sync 之后，按行写入替换帧，然后调用 `q->mem_ops->prepare(vb->planes[i].mem_priv)`（= `dma_sync_sgtable_for_device`）把 CPU 写入 flush 给设备；只处理 `12AP`（必要时 `12CP`）队列，meta/UFBC/其他格式跳过并计数；
+- 下游（imgsys/GPU）把 yuvo-1 转成 App 的 8-bit YUV420，替换内容随转换链生效；
+- 客户端（UI_Fetch_KM）：`HT_CamSubstitute`（prctl/mmap）、`VideoFrameFeeder`（MediaCodec 循环解码视频 → 裁剪/缩放到 1920×1440 → 打包 10-bit → `CAM_FEED`）、`CameraSubstituteActivity`（选视频/开关/状态）；
+- 验证：先写探针（固定灰度 N 帧 + 系统相机截图确认上游关系），再做视频替换全链路。
 
 ## 9. 边界与风险
 
 - **全局生效**：诊断/替换期间系统内所有走该 vb2 路径的相机流都受影响；内核无法区分 App。阶段 1 必须用 enable/disable + timeout 窗口，并考虑内核时间窗（2026-12-30）到期后控制面返回 `-EINVAL`、无法再关闭的问题。
 - **仅预览首期**：录像/拍照可能走其他队列、更高分辨率或 P2（imgsys）链路，是否覆盖由全流诊断结果决定。
 - **secure camera / TEE**（人脸解锁、部分金融验证）不经过普通 vb2 buffer，无法替换。
-- **格式**：阶段 1 首期只处理非压缩 NV12/NV21；RAW/UFBC/10-bit 跳过。
+- **格式**：阶段 1 目标格式由 8-bit NV12 改为 P1 的 `NV12_10P`（`12AP`，packed 10-bit）与 `NV12_12P`（`12CP`）；RAW/UFBC/meta 跳过。10-bit 打包顺序必须在写探针阶段确认。
 - **内容层**：替换帧与真实 AE/AF、3A 元数据不一致；相机指示灯不受本方案控制；固定视频循环属于内容分析，内核不处理。
 - **检测面**：与既有方案同级——新增 `htg_cam_*` 符号会出现在 kallsyms（本 ROM 普通 App/shell 读不了）；没有 kprobe/ftrace/运行时 hook、没有新设备/文件/proc/sysfs/printk；自定义内核本身对 verified boot/Play Integrity 的影响是已知残余。
 - **布局依赖**：P1 节点布局按 pinned 公开源码镜像，若真机 vendor 模块源码有差异，用诊断 JSON 的 `name/pipe_id/active_fmt` 交叉验证；不一致时按真机重新勘定。
@@ -223,4 +255,38 @@ struct htfg_cam_cfg {   /* 8 字节 */
   - 前摄 8s：`identP1=7`、`identP2=1`（imgsys `type=10` OUTPUT，dqbuf 702，`plane0_len=238544`）；NV12 640×482，另有 `12AP` 1920×1444、`12CP` 960×722 两路高位宽队列；全部 `vaddr 12/0`、`zero_seen=0`；
   - 全流（系统相机预览 + 拍照 + 录像）：8 槽全满；出现 `12AF` 1632×918（`plane0_len=2916352`，`zero_seen=31/37`）、`12CP` 816×460、`12AP` 1152×864、`MBBA` 4624×3468（20 MB Bayer）、GREY 576×336、NV12 640×360；
   - 页面确认 App 的 ImageReader 实际为 1920×1080，但表中没有约 3.1 MB 的 buffer；后摄 `total_dqbuf - cam_dqbuf = 1131` 次 dqbuf 未被识别 → 8 槽上限可能截断真实队列，或 App 流走未识别的 `ops/mem_ops` 路径。
-- **v2 调整（2026-12-13）**：槽位 8→32；所有 vb2 队列都记录（未识别队列写 `q->ops` 符号名）；qstat 新增 `kind/node_id/qops_p1/qmem_p1`；头部新增 `slot_overflow/unk_dqbuf/sym_p1_ops`；`CAM_STATUS` 832→3136 字节。待用户重编内核 + MyApplication 后复测，判据见 §6。
+- **v2 调整（2026-12-13）**：槽位 8→32；所有 vb2 队列都记录（未识别队列写 `q->ops` 符号名）；qstat 新增 `kind/node_id/qops_p1/qmem_p1`；头部新增 `slot_overflow/unk_dqbuf/sym_p1_ops`；`CAM_STATUS` 832→3136 字节。用户已重编刷机并复测。
+- **v2 真机结果（2026-12-13）**：
+  - 后摄 8s：`q_count=13`、`total=cam=2723`、`identP1=10`、`identP2=1`、`ovf=0`、`unk_dqbuf=156`；yuvo-1（id 9）1920×1440 `12AP`、yuvo-2（id 10）960×720 `12CP`、rzh1n2to（id 19）NV12 640×480、drzs4no（id 17）GREY 576×432；P2 `p2-imgsys` type=10、len=238544、dq=588；`mtk_aie_vb2_ops` 两路（type 10 YUV 640×480 + type 13 MMAP meta）；
+  - 前摄 8s：`total=cam=1755`、`identP1=7`、`identP2=1`、`ovf=0`；yuvo-1 1920×1444 `12AP`、yuvo-2 960×722 `12CP`、NV12 640×482；P2/`mtk_aie` 同上；
+  - 页面再次确认 App 的 ImageReader 为 1920×1080；两次运行都**没有 ~3.1MB 的 buffer**，且 `total == cam` → App buffer 不经过任何 vb2 dqbuf。
+- **写探针（2026-12-13 实现，待真机）**：`CAM_FEED` ARM/OFF（32 字节 cfg）；命中 `kind=P1` 且 `node_id/pipe_id` 匹配的 dqbuf 后填充 `value` 并调用 `mem_ops->prepare()` flush；`CameraDiagActivity` 增加实时 Y 预览、`ymean/ystd` 日志、按钮「探针 yuvo-1(9)/yuvo-2(10)/停止探针」与自动参数（`probe_id/probe_frames/probe_value/probe_delay_ms/probe_len`）。待用户重编内核 + MyApplication 后执行 §6 第 5 步。
+
+## 11. v2 路径分析（2026-12-13）
+
+### 11.1 真机数据
+
+| 项 | 后摄 8s | 前摄 8s |
+|---|---|---|
+| `q_count` | 13 | 10 |
+| `total / cam / slot_overflow` | 2723 / 2723 / 0 | 1755 / 1755 / 0 |
+| `ident_p1 / ident_p2` | 10 / 1 | 7 / 1 |
+| `unk_dqbuf` | 156（2×`mtk_aie`） | 156（2×`mtk_aie`） |
+| ≥1080p 的 YUV 队列 | yuvo-1 1920×1440 `12AP` | yuvo-1 1920×1444 `12AP` |
+| 其余图像队列 | yuvo-2 960×720 `12CP`、rzh1n2to NV12 640×480、drzs4no GREY 576×432 | yuvo-2 960×722 `12CP`、NV12 640×482 |
+
+### 11.2 结论与依据
+
+1. **App 的 1920×1080 ImageReader buffer 不在 vb2 路径上。** `total == cam` 且 `slot_overflow=0` 表示诊断期间所有 vb2 dqbuf 都已记录；表中不存在约 3.1 MB（1920×1080×1.5）的 buffer。App buffer 由 HAL/其他内核路径直接填充。
+2. **队列名被 16 字节截断，需按 `node_id` 区分。** `mtk-cam raw-0 y` 实为 `yuvo-1/yuvo-2`（id 9/10），`d`=`drzs4no-1`（id 17），`r`=`rzh1n2to-1`（id 19）；与 `mtk_cam-raw.c` 的 `capture_queues[]` 顺序一致。
+3. **fourcc 定义（pinned 源码 `mtk_camera-videodev2.h`）**：`12AP`=`V4L2_PIX_FMT_MTISP_NV12_10P`（10-bit packed）、`12CP`=`V4L2_PIX_FMT_MTISP_NV12_12P`、`12AF`=`V4L2_PIX_FMT_MTISP_NV12_10_UFBC`（UFBC 压缩）。P1 的 yuvo-1 输出 stride=2400（=1920×10/8），与 10-bit packed 一致。
+4. **imgsys 的 vb2 队列只是描述符包。** `platforms/isp71/mtk_imgsys_v4l2_vnode.h`：`Single Device` 节点 `buf_type=VIDEO_OUTPUT_MPLANE`、`vb2_ops=mtk_imgsys_vb2_video_ops`，buffer 为 `singlenode_desc` 描述符；真正的图像地址在 frameparam/descriptor 里，由硬件直接读写，不经过 vb2。这解释了 238544 字节的 P2 队列与缺失的 App buffer。
+5. **cache 语义**：`mtk_cam_vb2-dma-contig.c` 的 `mem_ops->prepare`=`dma_sync_sgtable_for_device`、`finish`=`dma_sync_sgtable_for_cpu`。若在 dqbuf 钩子写 yuvo buffer，必须再调用 `prepare()`，否则下游（imgsys/GPU）可能读到旧数据。
+6. **`mtk_aie_vb2_ops` 不是显示流**：两路队列分别是 640×480 YUV 输出与 MMAP meta，属于 AI 分析链路。
+
+### 11.3 推断（待写探针证实）
+
+- App 预览的上游几乎只能是 **yuvo-1**：它是唯一 ≥1080p 的 YUV 输出；HAL 读取后经 imgsys/GPU 裁剪 1920×1440 → 1920×1080 并转成 8-bit YUV420。
+- 因此阶段 1 的覆盖点应为 **yuvo-1 的 dqbuf**，写入 10-bit packed NV12（1920×1440、stride 2400），并在写后 `mem_ops->prepare()` flush；下游转换链会把替换内容带到 App。
+- 写探针（2026-12-13 已实现，待真机验证）：`CAM_FEED` 临时探针参数（节点号 9、帧数 N、填充值），在 yuvo-1 dqbuf 写入固定灰度并 flush；`CameraDiagActivity` 增加实时 Y 预览与 `ymean/ystd` 日志，画面变均匀/ystd 下降即证实上游关系。
+- 未知点：10-bit packed 的具体打包顺序（4 像素/5 字节或 16-bit 容器高位对齐）、HAL 是否对 yuvo-1 做 CPU/GPU/imgsys 读取、以及替换后 UV 平面与 3A 的兼容性。写探针会同时回答前两项中的读取路径问题。

@@ -441,7 +441,8 @@ struct htfg_mic_status {
  *
  * CAM_CTRL（op 16）：buf = struct htfg_cam_cfg、len >= 8；
  *   flags 支持 RESET / DIAG_ON / DIAG_OFF，出 count=当前是否诊断开启。
- * CAM_FEED（op 17）：阶段 0 未实现，返回 -EINVAL；预留给阶段 1 帧上传。
+ * CAM_FEED（op 17）：阶段 0.5 临时写探针（ARM/OFF），用于验证 P1 队列
+ *   是否为 App 预览的上游；阶段 1 将扩展为帧上传。
  * CAM_STATUS（op 18）：buf = struct htfg_cam_status、
  *   len >= HTFG_CAM_STATUS_SIZE；出 count=HTFG_CAM_STATUS_SIZE。
  */
@@ -469,6 +470,25 @@ struct htfg_mic_status {
 struct htfg_cam_cfg {
 	uint32_t size;		/* 入：HTFG_CAM_CFG_SIZE（ABI 自检） */
 	uint32_t flags;		/* 入：HTFG_CAM_F_* */
+};
+
+/* CAM_FEED（op 17）：临时写探针 */
+#define HTFG_CAM_FEED_SIZE	32	/* sizeof(struct htfg_cam_feed) */
+#define HTFG_CAM_FEED_F_ARM	(1u << 0)	/* 布防 */
+#define HTFG_CAM_FEED_F_OFF	(1u << 1)	/* 撤防 */
+#define HTFG_CAM_FEED_F_ALL	(HTFG_CAM_FEED_F_ARM | HTFG_CAM_FEED_F_OFF)
+#define HTFG_CAM_FEED_ANY_PIPE	0xffffffffu
+#define HTFG_CAM_FEED_MAX_LEN	(16u << 20)	/* offset/length 上限 */
+
+struct htfg_cam_feed {
+	uint32_t size;		/* 0  必须 = 32 */
+	uint32_t flags;		/* 4  HTFG_CAM_FEED_F_* */
+	uint32_t node_id;	/* 8  目标 P1 uid.id（如 yuvo-1 = 9） */
+	uint32_t frames;	/* 12 要填充的 dqbuf 帧数；0 = 关闭 */
+	uint32_t offset;	/* 16 plane0 内偏移 */
+	uint32_t length;	/* 20 填充字节数；0 = 到 plane0 末尾 */
+	uint32_t value;		/* 24 填充值（低 8 位） */
+	uint32_t pipe_id;	/* 28 0xffffffff = 任意 */
 };
 
 struct htfg_cam_qstat {

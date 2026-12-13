@@ -88,6 +88,8 @@ struct htg_cam_video_device {
 
 static_assert(sizeof(struct htfg_cam_cfg) == HTFG_CAM_CFG_SIZE,
 	      "htfg_cam_cfg size mismatch");
+static_assert(sizeof(struct htfg_cam_feed) == HTFG_CAM_FEED_SIZE,
+	      "htfg_cam_feed size mismatch");
 static_assert(sizeof(struct htfg_cam_status) == HTFG_CAM_STATUS_SIZE,
 	      "htfg_cam_status size mismatch");
 static_assert(sizeof(struct htfg_cam_qstat) == HTFG_CAM_QSTAT_SIZE,
@@ -120,6 +122,27 @@ struct htg_cam_slot {
 
 static struct htg_cam_slot htg_cam_slots[HTFG_CAM_MAX_QUEUES];
 
+/*
+ * Temporary write probe (phase 0.5).  Fills a byte range in the selected
+ * P1 node's latest dqbuf buffer and flushes it for the device, so the
+ * downstream converter can be observed.  Off by default; bounded by
+ * frames.  Not a production path.
+ */
+struct htg_cam_probe {
+	bool on;
+	u32 node_id;
+	u32 pipe_id;
+	u32 frames;
+	u32 offset;
+	u32 length;
+	u8 value;
+};
+
+static struct htg_cam_probe htg_cam_probe;
+static u32 htg_cam_probe_writes;
+static u32 htg_cam_probe_bytes;
+static u32 htg_cam_probe_fail;
+
 static void htg_cam_reset_locked(void)
 {
 	memset(htg_cam_slots, 0, sizeof(htg_cam_slots));
@@ -132,6 +155,10 @@ static void htg_cam_reset_locked(void)
 	htg_cam_unk_dqbuf = 0;
 	htg_cam_last_us = 0;
 	atomic_set(&htg_cam_atomic_skip, 0);
+	memset(&htg_cam_probe, 0, sizeof(htg_cam_probe));
+	htg_cam_probe_writes = 0;
+	htg_cam_probe_bytes = 0;
+	htg_cam_probe_fail = 0;
 	htg_cam_gen++;
 	/* Keep the resolved symbols: camera modules did not reload. */
 }
@@ -383,6 +410,35 @@ noinline void htg_cam_on_dqbuf(struct vb2_buffer *vb)
 		    (slot->st.dqbuf_calls % 30) == 0)
 			htg_cam_sample_locked(vb, &slot->st);
 		slot->st.last_us = (u32)((ktime_get_ns() - t0) / 1000);
+
+		/* Temporary write probe: fill the selected P1 frame. */
+		if (htg_cam_probe.on && kind == HTFG_CAM_KIND_P1 &&
+		    slot->st.node_id == htg_cam_probe.node_id &&
+		    (htg_cam_probe.pipe_id == HTFG_CAM_FEED_ANY_PIPE ||
+		     htg_cam_probe.pipe_id == slot->st.pipe_id) &&
+		    slot->st.plane0_len && vb->planes[0].mem_priv) {
+			void *va = vb2_plane_vaddr(vb, 0);
+			u32 off = htg_cam_probe.offset;
+			u32 len = htg_cam_probe.length;
+
+			if (va && !IS_ERR(va) && off < slot->st.plane0_len) {
+				if (!len || len > slot->st.plane0_len - off)
+					len = slot->st.plane0_len - off;
+				memset((u8 *)va + off, htg_cam_probe.value, len);
+				/* Flush our CPU writes for the downstream device. */
+				if (q->mem_ops && q->mem_ops->prepare)
+					q->mem_ops->prepare(
+						vb->planes[0].mem_priv);
+				htg_cam_probe_writes++;
+				htg_cam_probe_bytes += len;
+			} else {
+				htg_cam_probe_fail++;
+			}
+			if (htg_cam_probe.frames)
+				htg_cam_probe.frames--;
+			if (!htg_cam_probe.frames)
+				htg_cam_probe.on = false;
+		}
 	}
 
 	mutex_unlock(&htg_cam_lock);
@@ -434,11 +490,66 @@ void htg_cam_op_ctrl(struct htfg_op *kop)
 	mutex_unlock(&htg_cam_lock);
 }
 
-/* Reserved for phase 1 (frame upload); not implemented in the PoC. */
+/*
+ * Temporary write probe (phase 0.5).  ARM fills up to `frames` dqbuf
+ * buffers of the selected P1 node with `value`; OFF disarms.  Phase 1
+ * will extend this op to a real frame ring.
+ */
 void htg_cam_op_feed(struct htfg_op *kop)
 {
-	kop->out = (u32)-EINVAL;
+	struct htfg_cam_feed cfg;
+
+	kop->out = 0;
 	kop->count = 0;
+
+	if (!kop->buf || kop->len < sizeof(cfg)) {
+		kop->out = (u32)-EINVAL;
+		return;
+	}
+	if (copy_from_user(&cfg, (void __user *)kop->buf, sizeof(cfg))) {
+		kop->out = (u32)-EFAULT;
+		return;
+	}
+	if (cfg.size != HTFG_CAM_FEED_SIZE) {
+		kop->out = (u32)-EINVAL;
+		return;
+	}
+	if (cfg.flags & ~HTFG_CAM_FEED_F_ALL) {
+		kop->out = (u32)-EINVAL;
+		return;
+	}
+	if ((cfg.flags & HTFG_CAM_FEED_F_ARM) &&
+	    (cfg.flags & HTFG_CAM_FEED_F_OFF)) {
+		kop->out = (u32)-EINVAL;
+		return;
+	}
+	if ((cfg.flags & HTFG_CAM_FEED_F_ARM) && cfg.frames) {
+		if (!cfg.node_id ||
+		    cfg.offset > HTFG_CAM_FEED_MAX_LEN ||
+		    cfg.length > HTFG_CAM_FEED_MAX_LEN) {
+			kop->out = (u32)-EINVAL;
+			return;
+		}
+	}
+
+	mutex_lock(&htg_cam_lock);
+	if ((cfg.flags & HTFG_CAM_FEED_F_ARM) && cfg.frames) {
+		htg_cam_probe.on = true;
+		htg_cam_probe.node_id = cfg.node_id;
+		htg_cam_probe.pipe_id = cfg.pipe_id;
+		htg_cam_probe.frames = cfg.frames;
+		htg_cam_probe.offset = cfg.offset;
+		htg_cam_probe.length = cfg.length;
+		htg_cam_probe.value = (u8)cfg.value;
+		htg_cam_probe_writes = 0;
+		htg_cam_probe_bytes = 0;
+		htg_cam_probe_fail = 0;
+	} else {
+		/* OFF, or ARM with frames == 0, disarms. */
+		memset(&htg_cam_probe, 0, sizeof(htg_cam_probe));
+	}
+	kop->count = htg_cam_probe.on ? htg_cam_probe.frames : 0;
+	mutex_unlock(&htg_cam_lock);
 }
 
 void htg_cam_op_status(struct htfg_op *kop)

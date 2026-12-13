@@ -8,7 +8,7 @@
 
 麦克风替换（op 13/14/15）见本仓库 `docs/mic-substitute.md`：App 把预录音频解码为单声道 S16 后上传，内核在 ASoC `snd_soc_pcm_component_copy_user()` 返回后按 runtime 样本格式（S16/S24/S32_LE）覆盖 capture 数据；启用期间全局生效，默认纯替换，环境声混音为可选开关（内核默认关闭；UI_Fetch_KM 页面默认开启，增益 200）。源默认不循环，`AMBIENT` 关闭时尾部叠加“每帧共享符号 + 每声道独立幅度”的随机抖动（S16 1..4、S24 256..511、S32 65536..131071）避免全 0 被误判为麦克风无数据，同时避免 mono 下混抵消；纯替换的文件段也叠加每声道独立的 runtime 域 LSB 抖动以消除低位/声道指纹；`AMBIENT` 开启时尾部保持环境声混音（不叠加抖动）；调用方每次新录音前用 `REWIND` 把位置归零（内核不自动判断录音边界）。
 
-摄像头数据替换（op 16/17/18）见本仓库 `docs/camera-substitute.md`：阶段 0 是只读诊断——在 Image 的 `vb2_core_dqbuf()` 中挂钩，识别 mtk-cam（P1）与 imgsys（P2）的 videobuf2 队列，并记录所有 vb2 队列（未识别队列写 `q->ops` 符号名，最多 32 个），记录 dqbuf 次数、节点 active_fmt、buffer 类型/vaddr 可用性；不写任何相机帧。`CAM_FEED`（op 17）预留给阶段 1 的预览替换。
+摄像头数据替换（op 16/17/18）见本仓库 `docs/camera-substitute.md`：阶段 0 是只读诊断——在 Image 的 `vb2_core_dqbuf()` 中挂钩，识别 mtk-cam（P1）与 imgsys（P2）的 videobuf2 队列，并记录所有 vb2 队列（未识别队列写 `q->ops` 符号名，最多 32 个），记录 dqbuf 次数、节点 active_fmt、buffer 类型/vaddr 可用性；`CAM_FEED`（op 17）当前是临时写探针（ARM/OFF，向指定 P1 节点填充固定值并 flush），用于验证 App 预览的上游队列；阶段 1 会扩展为帧上传。
 
 > 状态：**仓库保持 public 进行云构建**。公开 runner 为 4 vCPU / 16 GiB；full LTO + KASAN 需要这个配置（私有 Free 计划只有 2 vCPU / 7.7 GiB，链接会被打挂，实测 63 分钟后在 `Build Kernel Stock` 被杀）。原厂 `boot.img` 被 `.gitignore` 排除，不随仓库上传。由用户自行构建、刷机、真机验证。
 
