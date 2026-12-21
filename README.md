@@ -108,4 +108,4 @@ stock 路径的 full LTO + KASAN/CFI 对 runner 内存/时间要求高；失败�
 - 公开 manifest 分支头（`05dd76e...`）不等于原厂内核提交 `38e2c85...`（后者未公开/未确认）；源码差异是残余风险，vendor 模块 CRC 必须在真机验证；
 - bootloader / TEE / AVB / Play Integrity 由用户自有方案处理。
 
-详见 `docs/detection-surface.md`。
+**开发红线**：所有功能开发和修改都必须先评估被各类 App 风控检测的风险与暴露风险——不新增可观测面（`/proc`/`/sys`/设备节点/文件等）、不新增日志、不新增可归因符号/字符串、不改变调用者与目标进程状态、未授权统一 `-EINVAL`、生产不保留调试通道；新增暴露面必须要么消除、要么在检测面文档中明确登记为残余。详见 `docs/detection-surface.md` §0。
