@@ -68,6 +68,13 @@ config HTFG
 	  Requires VIDEOBUF2_CORE=y (the videobuf2 core must be built into the
 	  same Image so the hook links without module dependencies).
 
+	  SENSOR_CTRL / SENSOR_STATUS (op 21/22) add a read-only diagnostic
+	  hook in vfs_read() for the vendor hf_manager character device.
+	  When diagnostics are enabled it parses the 76-byte hf_manager_event
+	  stream in the caller's buffer and records per-sensor_type/action
+	  counts, timestamp intervals and word[0..7] samples; it never
+	  modifies the read buffer or vendor state.
+
 	  If unsure, say N.
 
 config HTFG_ALLOW_TOOL_UID

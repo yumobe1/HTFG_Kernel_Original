@@ -563,10 +563,93 @@ struct htfg_cam_status {
 	struct htfg_cam_qstat q[HTFG_CAM_MAX_QUEUES];	/* 64..3135 */
 };
 
+/*
+ * ------------------------------------------------------------------ SENSOR
+ * 传感器 /dev/hf_manager 读流只读诊断（Phase 0B，op 21/22）。
+ *
+ * 数据面钩子：Image 内 fs/read_write.c 的 vfs_read() 返回前调用
+ * htg_sensor_on_read(file, buf, ret)。只在诊断开启且 file 为 hf_manager
+ * 字符设备时，按 76 字节事件解析用户缓冲（只读，不修改任何字节）：
+ *   struct hf_manager_event (packed, 76 bytes):
+ *     s64 timestamp; u8 sensor_type; u8 accuracy; u8 action; u8 padding;
+ *     s32 word[16];
+ * 记录全局计数与每个 sensor_type 的 action 计数、时间戳间隔、
+ * first/last word[0..7] 样本。零 printk、零新节点/线程/定时器。
+ *
+ * SENSOR_CTRL（op 21）：buf=struct htfg_sensor_cfg，len>=8；
+ *   flags = RESET / DIAG_ON / DIAG_OFF；出 count=当前是否诊断开启。
+ * SENSOR_STATUS（op 22）：buf=struct htfg_sensor_status，
+ *   len>=HTFG_SENSOR_STATUS_SIZE；出 count=HTFG_SENSOR_STATUS_SIZE。
+ */
+#define HTFG_OP_SENSOR_CTRL	21	/* 查询/重置/开关读流诊断 */
+#define HTFG_OP_SENSOR_STATUS	22	/* 读取传感器读流诊断状态 */
+
+#define HTFG_SENSOR_F_RESET	(1u << 0)	/* 清零计数与类型表 */
+#define HTFG_SENSOR_F_DIAG_ON	(1u << 1)	/* 打开诊断采样 */
+#define HTFG_SENSOR_F_DIAG_OFF	(1u << 2)	/* 关闭诊断采样 */
+#define HTFG_SENSOR_F_ALL	(HTFG_SENSOR_F_RESET | \
+				 HTFG_SENSOR_F_DIAG_ON | \
+				 HTFG_SENSOR_F_DIAG_OFF)
+
+#define HTFG_SENSOR_CFG_SIZE	8	/* sizeof(struct htfg_sensor_cfg) */
+#define HTFG_SENSOR_MAX_TYPES	256	/* hf_manager_event.sensor_type 为 u8 */
+#define HTFG_SENSOR_ACT_NUM	7	/* action 0..6 */
+#define HTFG_SENSOR_WORDS	8	/* 采样保存 word[0..7] */
+#define HTFG_SENSOR_TSTAT_SIZE	168	/* sizeof(struct htfg_sensor_type_stat) */
+#define HTFG_SENSOR_STATUS_SIZE	43136	/* sizeof(struct htfg_sensor_status) */
+
+struct htfg_sensor_cfg {
+	uint32_t size;		/* 入：HTFG_SENSOR_CFG_SIZE（ABI 自检） */
+	uint32_t flags;		/* 入：HTFG_SENSOR_F_* */
+};
+
+struct htfg_sensor_type_stat {
+	uint64_t first_ts;		/* 0  该 type 首条事件时间戳(ns) */
+	uint64_t last_ts;		/* 8  该 type 末条事件时间戳(ns) */
+	uint64_t min_dt_ns;		/* 16 同 type 最小正间隔 */
+	uint64_t max_dt_ns;		/* 24 同 type 最大正间隔 */
+	uint64_t sum_dt_ns;		/* 32 同 type 正间隔总和 */
+	int32_t  first_word[HTFG_SENSOR_WORDS];	/* 40..71 首条事件 word[0..7] */
+	int32_t  last_word[HTFG_SENSOR_WORDS];	/* 72..103 末条事件 word[0..7] */
+	uint32_t action_count[HTFG_SENSOR_ACT_NUM]; /* 104..131 */
+	uint32_t used;			/* 132 该槽位已使用 */
+	uint32_t total;			/* 136 该 type 全部 action 事件数 */
+	uint32_t interval_count;	/* 140 参与间隔统计的事件对数 */
+	uint32_t last_action;		/* 144 末条事件 action */
+	uint32_t last_accuracy;		/* 148 末条事件 accuracy */
+	uint32_t reserved[4];		/* 152..167 预留填 0 */
+};
+
+struct htfg_sensor_status {
+	uint64_t bytes_seen;		/* 0  匹配 read 返回的总字节数 */
+	uint64_t total_hook_us;		/* 8  钩子处理总耗时(us) */
+	uint64_t last_hook_us;		/* 16 最近一次钩子处理耗时(us) */
+	uint32_t size;			/* 24 = HTFG_SENSOR_STATUS_SIZE */
+	uint32_t version;		/* 28 当前 1 */
+	uint32_t flags;			/* 32 当前诊断状态（HTFG_SENSOR_F_DIAG_ON） */
+	uint32_t match_mode;		/* 36 0=未匹配 1=owner 2=read符号 3=fops符号 4=dentry名 */
+	uint32_t hook_calls;		/* 40 匹配到的 hf_manager read 次数 */
+	uint32_t events_seen;		/* 44 解析到的完整 76 字节事件数 */
+	uint32_t incomplete_bytes;	/* 48 各次 read 尾部不足 76 字节的累计字节 */
+	uint32_t types_seen;		/* 52 出现过的 sensor_type 数 */
+	uint32_t sym_read_ok;		/* 56 hf_manager_read 符号已解析 */
+	uint32_t sym_fops_ok;		/* 60 hf_manager_fops 符号已解析 */
+	uint32_t last_read_ret;		/* 64 最近一次匹配 read 的返回值 */
+	uint32_t last_event_type;	/* 68 最近一条事件 sensor_type */
+	uint32_t last_event_action;	/* 72 最近一条事件 action */
+	uint32_t last_event_accuracy;	/* 76 最近一条事件 accuracy */
+	int32_t  last_event_words[HTFG_SENSOR_WORDS]; /* 80..111 最近 word[0..7] */
+	uint32_t copy_faults;		/* 112 copy_from_user 失败次数 */
+	uint32_t reserved[3];		/* 116..127 预留填 0 */
+	struct htfg_sensor_type_stat types[HTFG_SENSOR_MAX_TYPES]; /* 128.. */
+};
+
 #ifdef __KERNEL__
 struct snd_pcm_substream;
 struct vb2_buffer;
+struct file;
 
+void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret);
 void htg_mic_post_copy(struct snd_pcm_substream *substream, void __user *buf,
 		       unsigned long bytes);
 void htg_mic_note_mmap(struct snd_pcm_substream *substream);
