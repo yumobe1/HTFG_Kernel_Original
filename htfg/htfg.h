@@ -576,8 +576,14 @@ struct htfg_cam_status {
  * 记录全局计数与每个 sensor_type 的 action 计数、时间戳间隔、
  * first/last word[0..7] 样本。零 printk、零新节点/线程/定时器。
  *
+ * Phase 1 固定测试值改写：TEST_ON 开启后，仅对 action==0 (DATA_ACTION)
+ * 的已知目标类型，按类型把已定义的 word 写成固定测试值并 copy_to_user
+ * 回用户缓冲；时间戳/类型/accuracy/事件条数/未使用 word/非 DATA 事件
+ * 保持原样。TEST_OFF 关闭。该模式仅用于真机链路与映射标定。
+ *
  * SENSOR_CTRL（op 21）：buf=struct htfg_sensor_cfg，len>=8；
- *   flags = RESET / DIAG_ON / DIAG_OFF；出 count=当前是否诊断开启。
+ *   flags = RESET / DIAG_ON / DIAG_OFF / TEST_ON / TEST_OFF；
+ *   出 count=当前是否诊断开启。
  * SENSOR_STATUS（op 22）：buf=struct htfg_sensor_status，
  *   len>=HTFG_SENSOR_STATUS_SIZE；出 count=HTFG_SENSOR_STATUS_SIZE。
  */
@@ -587,9 +593,13 @@ struct htfg_cam_status {
 #define HTFG_SENSOR_F_RESET	(1u << 0)	/* 清零计数与类型表 */
 #define HTFG_SENSOR_F_DIAG_ON	(1u << 1)	/* 打开诊断采样 */
 #define HTFG_SENSOR_F_DIAG_OFF	(1u << 2)	/* 关闭诊断采样 */
+#define HTFG_SENSOR_F_TEST_ON	(1u << 3)	/* Phase 1 固定测试值改写开 */
+#define HTFG_SENSOR_F_TEST_OFF	(1u << 4)	/* Phase 1 固定测试值改写关 */
 #define HTFG_SENSOR_F_ALL	(HTFG_SENSOR_F_RESET | \
 				 HTFG_SENSOR_F_DIAG_ON | \
-				 HTFG_SENSOR_F_DIAG_OFF)
+				 HTFG_SENSOR_F_DIAG_OFF | \
+				 HTFG_SENSOR_F_TEST_ON | \
+				 HTFG_SENSOR_F_TEST_OFF)
 
 #define HTFG_SENSOR_CFG_SIZE	8	/* sizeof(struct htfg_sensor_cfg) */
 #define HTFG_SENSOR_MAX_TYPES	256	/* hf_manager_event.sensor_type 为 u8 */
@@ -626,7 +636,7 @@ struct htfg_sensor_status {
 	uint64_t last_hook_us;		/* 16 最近一次钩子处理耗时(us) */
 	uint32_t size;			/* 24 = HTFG_SENSOR_STATUS_SIZE */
 	uint32_t version;		/* 28 当前 1 */
-	uint32_t flags;			/* 32 当前诊断状态（HTFG_SENSOR_F_DIAG_ON） */
+	uint32_t flags;			/* 32 当前状态（DIAG_ON | TEST_ON） */
 	uint32_t match_mode;		/* 36 0=未匹配 1=owner 2=read符号 3=fops符号 4=dentry名 */
 	uint32_t hook_calls;		/* 40 匹配到的 hf_manager read 次数 */
 	uint32_t events_seen;		/* 44 解析到的完整 76 字节事件数 */
@@ -640,7 +650,9 @@ struct htfg_sensor_status {
 	uint32_t last_event_accuracy;	/* 76 最近一条事件 accuracy */
 	int32_t  last_event_words[HTFG_SENSOR_WORDS]; /* 80..111 最近 word[0..7] */
 	uint32_t copy_faults;		/* 112 copy_from_user 失败次数 */
-	uint32_t reserved[3];		/* 116..127 预留填 0 */
+	uint32_t rewrite_events;	/* 116 Phase 1 测试改写成功事件数 */
+	uint32_t rewrite_faults;	/* 120 测试改写 copy_to_user 失败次数 */
+	uint32_t reserved;		/* 124 预留填 0 */
 	struct htfg_sensor_type_stat types[HTFG_SENSOR_MAX_TYPES]; /* 128.. */
 };
 

@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * HTFG sensor HAL read-stream diagnostics (Phase 0B).
+ * HTFG sensor HAL read-stream diagnostics (Phase 0B) and Phase 1 fixed
+ * test-value rewrite.
  *
  * Data-plane hook: a direct call inserted into fs/read_write.c vfs_read()
  * after the file operation returns and before vfs_read() returns to the
- * caller.  Only when diagnostics are enabled and the file is the vendor
- * hf_manager character device does it parse the just-read user buffer as
- * a sequence of 76-byte hf_manager_event records.  It is strictly
- * read-only: it never modifies the buffer, the file position, the return
- * value, or any vendor state.
+ * caller.  Only when diagnostics or test rewrite are enabled and the file
+ * is the vendor hf_manager character device does it parse the just-read
+ * user buffer as a sequence of 76-byte hf_manager_event records.
+ *
+ * Phase 0B diagnostics are read-only.  Phase 1 test rewrite (TEST_ON)
+ * replaces only the defined word[] entries of DATA_ACTION events for a
+ * fixed set of target sensor types and writes the record back with
+ * copy_to_user.  Timestamps, sensor_type, accuracy, action, event count,
+ * unused words and all non-DATA events are left untouched.
  *
  * The event layout mirrors drivers/misc/mediatek/sensor/2.0/core/
  * hf_sensor_io.h (packed, 4-byte aligned, 76 bytes):
@@ -18,7 +23,8 @@
  *
  * Per sensor_type we count action 0..6, record first/last timestamps and
  * sample word[0..7].  Zero printk / zero new files, devices, proc or
- * sysfs entries.  When diagnostics are off the hook is one branch.
+ * sysfs entries.  When both diagnostics and test rewrite are off the
+ * hook is one branch.
  */
 #include <linux/kernel.h>
 #include <linux/errno.h>
@@ -62,6 +68,7 @@ static_assert(sizeof(struct htfg_sensor_status) == HTFG_SENSOR_STATUS_SIZE,
 
 static DEFINE_MUTEX(htg_sensor_lock);
 static bool htg_sensor_diag_on;
+static bool htg_sensor_test_on;
 
 /* Resolved vendor-module symbols; 0 = not found yet. */
 static unsigned long htg_sensor_hf_read;
@@ -92,7 +99,6 @@ static void htg_sensor_reset_locked(void)
 	htg_sensor_status.version = 1;
 }
 
-/*
 /*
  * Return match mode:
  *   0 = not hf_manager
@@ -125,6 +131,146 @@ static u32 htg_sensor_match(struct file *file)
 	    strcmp(file->f_path.dentry->d_name.name, "hf_manager") == 0)
 		return 4;
 	return 0;
+}
+
+/*
+ * Phase 1: fixed test-value rewrite for DATA_ACTION events only.
+ *
+ * The constants are chosen so every target type has an easily recognised
+ * App-visible value (see the Phase 1 verification table in docs/).  Only
+ * the words defined for each sensor_type are touched; the remaining
+ * words (which may contain uninitialised vendor data) are preserved.
+ */
+static bool htg_sensor_test_rewrite(struct htg_sensor_event *ev)
+{
+	if (ev->action != 0)	/* DATA_ACTION only */
+		return false;
+
+	switch (ev->sensor_type) {
+	case 1:		/* ACCELEROMETER */
+	case 35:	/* ACCELEROMETER_UNCALIBRATED */
+		ev->word[0] = 1000;
+		ev->word[1] = 2000;
+		ev->word[2] = 3000;
+		if (ev->sensor_type == 35) {
+			ev->word[3] = 0;
+			ev->word[4] = 0;
+			ev->word[5] = 0;
+		}
+		return true;
+	case 4:		/* GYROSCOPE */
+	case 16:	/* GYROSCOPE_UNCALIBRATED */
+		ev->word[0] = 100000;
+		ev->word[1] = 200000;
+		ev->word[2] = 300000;
+		if (ev->sensor_type == 16) {
+			ev->word[3] = 0;
+			ev->word[4] = 0;
+			ev->word[5] = 0;
+		}
+		return true;
+	case 2:		/* MAGNETIC_FIELD */
+		ev->word[0] = 10000;
+		ev->word[1] = 20000;
+		ev->word[2] = 30000;
+		return true;
+	case 14:	/* MAGNETIC_FIELD_UNCALIBRATED */
+		ev->word[0] = 220480;	/* 10 uT + bias 210.48 */
+		ev->word[1] = 35000;	/* 20 uT + bias 15.00 */
+		ev->word[2] = -224040;	/* 30 uT + bias -254.04 */
+		ev->word[3] = 210480;
+		ev->word[4] = 15000;
+		ev->word[5] = -254040;
+		return true;
+	case 9:		/* GRAVITY */
+		ev->word[0] = 0;
+		ev->word[1] = 0;
+		ev->word[2] = 9800000;
+		return true;
+	case 10:	/* LINEAR_ACCELERATION */
+		ev->word[0] = 100000;
+		ev->word[1] = 200000;
+		ev->word[2] = 300000;
+		return true;
+	case 11:	/* ROTATION_VECTOR */
+	case 15:	/* GAME_ROTATION_VECTOR */
+	case 20:	/* GEOMAGNETIC_ROTATION_VECTOR */
+		ev->word[0] = 500000;
+		ev->word[1] = 500000;
+		ev->word[2] = 500000;
+		ev->word[3] = 500000;
+		return true;
+	case 3:		/* ORIENTATION */
+		ev->word[0] = 90000000;
+		ev->word[1] = -10000000;
+		ev->word[2] = 20000000;
+		ev->word[3] = 0;
+		return true;
+	case 17:	/* SIGNIFICANT_MOTION */
+		ev->word[0] = 2;
+		return true;
+	case 18:	/* STEP_DETECTOR */
+		ev->word[0] = 7;
+		return true;
+	case 19:	/* STEP_COUNTER */
+		ev->word[0] = 7777;
+		return true;
+	case 23:	/* WAKE_GESTURE */
+		ev->word[0] = 2;
+		return true;
+	case 27:	/* DEVICE_ORIENTATION */
+		ev->word[0] = 2;
+		return true;
+	case 75:	/* PICKUP_DETECT */
+		ev->word[0] = 1;
+		ev->word[1] = 999;
+		return true;
+	case 79:	/* PEDO_MINUTE */
+		ev->word[0] = 11;
+		ev->word[1] = 22;
+		ev->word[2] = 33;
+		ev->word[3] = 44;
+		ev->word[4] = 55;
+		ev->word[5] = 66;
+		return true;
+	case 81:	/* ELEVATOR_DETECT */
+		ev->word[0] = 1;
+		return true;
+	case 82:	/* OPLUS_ACTIVITY_RECOGNITION */
+		ev->word[0] = 1;
+		ev->word[1] = 2;
+		ev->word[2] = 3;
+		ev->word[3] = 4;
+		ev->word[4] = 5;
+		ev->word[5] = 6;
+		return true;
+	case 83:	/* OPLUS_STATION_DETECT */
+		ev->word[0] = 1;
+		ev->word[1] = -99;
+		ev->word[2] = 3;
+		return true;
+	case 124:	/* POCKET */
+		ev->word[0] = 7;
+		ev->word[1] = 8;
+		ev->word[2] = 9;
+		return true;
+	case 125:	/* FLIGHT_DETECT */
+		ev->word[0] = 7;
+		return true;
+	default:
+		return false;
+	}
+}
+
+static u32 htg_sensor_cur_flags(void)
+{
+	u32 f = 0;
+
+	if (READ_ONCE(htg_sensor_diag_on))
+		f |= HTFG_SENSOR_F_DIAG_ON;
+	if (READ_ONCE(htg_sensor_test_on))
+		f |= HTFG_SENSOR_F_TEST_ON;
+	return f;
 }
 
 static void htg_sensor_note_event_locked(const struct htg_sensor_event *ev)
@@ -176,12 +322,16 @@ static void htg_sensor_note_event_locked(const struct htg_sensor_event *ev)
 
 /*
  * Called from vfs_read() after a successful file operation.  Runs in
- * process context; copy_from_user is allowed.  Never modifies the buffer.
+ * process context; copy_from_user is allowed.  In Phase 0B diagnostics
+ * mode it never modifies the buffer.  In Phase 1 TEST_ON mode it rewrites
+ * only the defined words of DATA_ACTION target events with copy_to_user.
  */
 void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 {
 	struct htg_sensor_event ev;
 	struct htfg_sensor_status *st = &htg_sensor_status;
+	bool diag_on;
+	bool test_on;
 	size_t len;
 	size_t off;
 	u64 start_ns;
@@ -189,7 +339,8 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 	u64 dur_us;
 	u32 mode;
 
-	if (!READ_ONCE(htg_sensor_diag_on) || ret <= 0 || !buf)
+	if ((!READ_ONCE(htg_sensor_diag_on) &&
+	     !READ_ONCE(htg_sensor_test_on)) || ret <= 0 || !buf)
 		return;
 
 	mode = htg_sensor_match(file);
@@ -198,30 +349,50 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 
 	len = (size_t)ret;
 	mutex_lock(&htg_sensor_lock);
-	start_ns = ktime_get_ns();
+	diag_on = READ_ONCE(htg_sensor_diag_on);
+	test_on = READ_ONCE(htg_sensor_test_on);
+	if (!diag_on && !test_on) {
+		mutex_unlock(&htg_sensor_lock);
+		return;
+	}
 
-	st->hook_calls++;
-	st->last_read_ret = (u32)ret;
-	st->bytes_seen += (u64)ret;
-	if (!st->match_mode)
-		st->match_mode = mode;
+	start_ns = ktime_get_ns();
+	if (diag_on) {
+		st->hook_calls++;
+		st->last_read_ret = (u32)ret;
+		st->bytes_seen += (u64)ret;
+		if (!st->match_mode)
+			st->match_mode = mode;
+	}
 
 	off = 0;
 	while (off + sizeof(ev) <= len) {
 		if (copy_from_user(&ev, buf + off, sizeof(ev))) {
-			st->copy_faults++;
+			if (diag_on)
+				st->copy_faults++;
+			else
+				st->rewrite_faults++;
 			break;
 		}
+		if (diag_on)
+			htg_sensor_note_event_locked(&ev);
+		if (test_on && htg_sensor_test_rewrite(&ev)) {
+			if (copy_to_user(buf + off, &ev, sizeof(ev)))
+				st->rewrite_faults++;
+			else
+				st->rewrite_events++;
+		}
 		off += sizeof(ev);
-		htg_sensor_note_event_locked(&ev);
 	}
-	if (len % sizeof(ev))
+	if (diag_on && len % sizeof(ev))
 		st->incomplete_bytes += (u32)(len % sizeof(ev));
 
-	end_ns = ktime_get_ns();
-	dur_us = (end_ns - start_ns) / 1000;
-	st->last_hook_us = dur_us;
-	st->total_hook_us += dur_us;
+	if (diag_on) {
+		end_ns = ktime_get_ns();
+		dur_us = (end_ns - start_ns) / 1000;
+		st->last_hook_us = dur_us;
+		st->total_hook_us += dur_us;
+	}
 	mutex_unlock(&htg_sensor_lock);
 }
 
@@ -249,7 +420,7 @@ void htg_sensor_op_ctrl(struct htfg_op *kop)
 	}
 
 	flags = cfg.flags;
-	if (flags & HTFG_SENSOR_F_DIAG_ON)
+	if (flags & (HTFG_SENSOR_F_DIAG_ON | HTFG_SENSOR_F_TEST_ON))
 		htg_sensor_resolve();
 
 	mutex_lock(&htg_sensor_lock);
@@ -259,11 +430,15 @@ void htg_sensor_op_ctrl(struct htfg_op *kop)
 		WRITE_ONCE(htg_sensor_diag_on, true);
 	if (flags & HTFG_SENSOR_F_DIAG_OFF)
 		WRITE_ONCE(htg_sensor_diag_on, false);
+	if (flags & HTFG_SENSOR_F_TEST_ON)
+		WRITE_ONCE(htg_sensor_test_on, true);
+	if (flags & HTFG_SENSOR_F_TEST_OFF)
+		WRITE_ONCE(htg_sensor_test_on, false);
 
 	on = READ_ONCE(htg_sensor_diag_on);
 	htg_sensor_status.size = HTFG_SENSOR_STATUS_SIZE;
 	htg_sensor_status.version = 1;
-	htg_sensor_status.flags = on ? HTFG_SENSOR_F_DIAG_ON : 0;
+	htg_sensor_status.flags = htg_sensor_cur_flags();
 	htg_sensor_status.sym_read_ok =
 		READ_ONCE(htg_sensor_hf_read) ? 1 : 0;
 	htg_sensor_status.sym_fops_ok =
@@ -293,8 +468,7 @@ void htg_sensor_op_status(struct htfg_op *kop)
 	mutex_lock(&htg_sensor_lock);
 	htg_sensor_status.size = HTFG_SENSOR_STATUS_SIZE;
 	htg_sensor_status.version = 1;
-	htg_sensor_status.flags = READ_ONCE(htg_sensor_diag_on) ?
-		HTFG_SENSOR_F_DIAG_ON : 0;
+	htg_sensor_status.flags = htg_sensor_cur_flags();
 	htg_sensor_status.sym_read_ok =
 		READ_ONCE(htg_sensor_hf_read) ? 1 : 0;
 	htg_sensor_status.sym_fops_ok =
