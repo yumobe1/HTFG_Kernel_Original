@@ -13,7 +13,10 @@
  * replaces only the defined word[] entries of DATA_ACTION events for a
  * fixed set of target sensor types and writes the record back with
  * copy_to_user.  Timestamps, sensor_type, accuracy, action, event count,
- * unused words and all non-DATA events are left untouched.
+ * unused words and all non-DATA events are left untouched.  Phase 1.5
+ * adds an independent SWEEP_ON calibration mode (fixed 10-slot timestamp
+ * schedule for continuous sensors, event-index sweep for pocket) which is
+ * test-only and must be turned off after calibration.
  *
  * The event layout mirrors drivers/misc/mediatek/sensor/2.0/core/
  * hf_sensor_io.h (packed, 4-byte aligned, 76 bytes):
@@ -40,6 +43,7 @@
 #include <linux/string.h>
 #include <linux/kallsyms.h>
 #include <linux/vmalloc.h>
+#include <linux/math64.h>
 #include <linux/compiler.h>
 #include <linux/build_bug.h>
 #include <linux/htfg.h>
@@ -69,6 +73,8 @@ static_assert(sizeof(struct htfg_sensor_status) == HTFG_SENSOR_STATUS_SIZE,
 static DEFINE_MUTEX(htg_sensor_lock);
 static bool htg_sensor_diag_on;
 static bool htg_sensor_test_on;
+static bool htg_sensor_sweep_on;
+static u32 htg_sensor_pocket_sweep_seq;
 
 /* Resolved vendor-module symbols; 0 = not found yet. */
 static unsigned long htg_sensor_hf_read;
@@ -262,6 +268,78 @@ static bool htg_sensor_test_rewrite(struct htg_sensor_event *ev)
 	}
 }
 
+/*
+ * Phase 1.5 calibration sweep (test-only).
+ *
+ * Continuous sensors 1/35/4/16/2/14 cycle through 10 vectors, one per
+ * second, selected by the event timestamp second slot.  The App can
+ * therefore recover the exact test vector from each SensorEvent.timestamp
+ * without any kernel-side history.  POCKET (124) is event-driven and rare:
+ * each DATA event advances a per-mode sequence and writes
+ * word0 = idx (0..9), word1 = 100 + idx, word2 = 200 + idx.
+ */
+static const s32 htg_sensor_sweep_vec[10][3] = {
+	{ 0, 0, 0 },
+	{ 1000, 0, 0 },
+	{ -1000, 0, 0 },
+	{ 0, 1000, 0 },
+	{ 0, -1000, 0 },
+	{ 0, 0, 1000 },
+	{ 0, 0, -1000 },
+	{ 2000, 3000, 4000 },
+	{ -2000, -3000, -4000 },
+	{ 10000, 20000, 30000 },
+};
+
+static bool htg_sensor_sweep_rewrite(struct htg_sensor_event *ev)
+{
+	u64 ts;
+	u32 idx;
+	s32 scale;
+	u32 i;
+
+	if (ev->action != 0)	/* DATA_ACTION only */
+		return false;
+
+	if (ev->sensor_type == 124) {	/* POCKET */
+		idx = htg_sensor_pocket_sweep_seq % 10;
+		htg_sensor_pocket_sweep_seq++;
+		ev->word[0] = (s32)idx;
+		ev->word[1] = 100 + (s32)idx;
+		ev->word[2] = 200 + (s32)idx;
+		return true;
+	}
+
+	switch (ev->sensor_type) {
+	case 1:		/* ACCELEROMETER */
+	case 35:	/* ACCELEROMETER_UNCALIBRATED */
+		scale = 1;
+		break;
+	case 4:		/* GYROSCOPE */
+	case 16:	/* GYROSCOPE_UNCALIBRATED */
+		scale = 100;
+		break;
+	case 2:		/* MAGNETIC_FIELD */
+	case 14:	/* MAGNETIC_FIELD_UNCALIBRATED */
+		scale = 10;
+		break;
+	default:
+		return false;
+	}
+
+	ts = ev->timestamp > 0 ? (u64)ev->timestamp : 0;
+	idx = (u32)(div_u64(ts, 1000000000ULL) % 10ULL);
+	for (i = 0; i < 3; i++)
+		ev->word[i] = htg_sensor_sweep_vec[idx][i] * scale;
+	if (ev->sensor_type == 35 || ev->sensor_type == 16 ||
+	    ev->sensor_type == 14) {
+		ev->word[3] = 0;
+		ev->word[4] = 0;
+		ev->word[5] = 0;
+	}
+	return true;
+}
+
 static u32 htg_sensor_cur_flags(void)
 {
 	u32 f = 0;
@@ -270,6 +348,8 @@ static u32 htg_sensor_cur_flags(void)
 		f |= HTFG_SENSOR_F_DIAG_ON;
 	if (READ_ONCE(htg_sensor_test_on))
 		f |= HTFG_SENSOR_F_TEST_ON;
+	if (READ_ONCE(htg_sensor_sweep_on))
+		f |= HTFG_SENSOR_F_SWEEP_ON;
 	return f;
 }
 
@@ -293,14 +373,23 @@ static void htg_sensor_note_event_locked(const struct htg_sensor_event *ev)
 		htg_sensor_status.types_seen++;
 	}
 
-	if (ts->total > 0 && ts_ns > ts->last_ts) {
-		dt = ts_ns - ts->last_ts;
-		if (ts->interval_count == 0 || dt < ts->min_dt_ns)
-			ts->min_dt_ns = dt;
-		if (dt > ts->max_dt_ns)
-			ts->max_dt_ns = dt;
-		ts->sum_dt_ns += dt;
-		ts->interval_count++;
+	/*
+	 * Only DATA_ACTION intervals are meaningful for sampling-rate stats.
+	 * FLUSH/BIAS/CALI events can carry synthetic or stale timestamps and
+	 * used to pollute max_dt_ns/meanFrequencyHz.  Keep last_data_ts in
+	 * the type slot's formerly reserved area (same 168-byte ABI).
+	 */
+	if (action == 0) {
+		if (ts->last_data_ts && ts_ns > ts->last_data_ts) {
+			dt = ts_ns - ts->last_data_ts;
+			if (ts->interval_count == 0 || dt < ts->min_dt_ns)
+				ts->min_dt_ns = dt;
+			if (dt > ts->max_dt_ns)
+				ts->max_dt_ns = dt;
+			ts->sum_dt_ns += dt;
+			ts->interval_count++;
+		}
+		ts->last_data_ts = ts_ns;
 	}
 
 	ts->total++;
@@ -332,6 +421,7 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 	struct htfg_sensor_status *st = &htg_sensor_status;
 	bool diag_on;
 	bool test_on;
+	bool sweep_on;
 	size_t len;
 	size_t off;
 	u64 start_ns;
@@ -340,7 +430,8 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 	u32 mode;
 
 	if ((!READ_ONCE(htg_sensor_diag_on) &&
-	     !READ_ONCE(htg_sensor_test_on)) || ret <= 0 || !buf)
+	     !READ_ONCE(htg_sensor_test_on) &&
+	     !READ_ONCE(htg_sensor_sweep_on)) || ret <= 0 || !buf)
 		return;
 
 	mode = htg_sensor_match(file);
@@ -351,7 +442,8 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 	mutex_lock(&htg_sensor_lock);
 	diag_on = READ_ONCE(htg_sensor_diag_on);
 	test_on = READ_ONCE(htg_sensor_test_on);
-	if (!diag_on && !test_on) {
+	sweep_on = READ_ONCE(htg_sensor_sweep_on);
+	if (!diag_on && !test_on && !sweep_on) {
 		mutex_unlock(&htg_sensor_lock);
 		return;
 	}
@@ -376,11 +468,19 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 		}
 		if (diag_on)
 			htg_sensor_note_event_locked(&ev);
-		if (test_on && htg_sensor_test_rewrite(&ev)) {
-			if (copy_to_user(buf + off, &ev, sizeof(ev)))
-				st->rewrite_faults++;
-			else
-				st->rewrite_events++;
+		{
+			bool rewritten = false;
+
+			if (sweep_on)
+				rewritten = htg_sensor_sweep_rewrite(&ev);
+			if (!rewritten && test_on)
+				rewritten = htg_sensor_test_rewrite(&ev);
+			if (rewritten) {
+				if (copy_to_user(buf + off, &ev, sizeof(ev)))
+					st->rewrite_faults++;
+				else
+					st->rewrite_events++;
+			}
 		}
 		off += sizeof(ev);
 	}
@@ -420,12 +520,15 @@ void htg_sensor_op_ctrl(struct htfg_op *kop)
 	}
 
 	flags = cfg.flags;
-	if (flags & (HTFG_SENSOR_F_DIAG_ON | HTFG_SENSOR_F_TEST_ON))
+	if (flags & (HTFG_SENSOR_F_DIAG_ON | HTFG_SENSOR_F_TEST_ON |
+		     HTFG_SENSOR_F_SWEEP_ON))
 		htg_sensor_resolve();
 
 	mutex_lock(&htg_sensor_lock);
-	if (flags & HTFG_SENSOR_F_RESET)
+	if (flags & HTFG_SENSOR_F_RESET) {
 		htg_sensor_reset_locked();
+		htg_sensor_pocket_sweep_seq = 0;
+	}
 	if (flags & HTFG_SENSOR_F_DIAG_ON)
 		WRITE_ONCE(htg_sensor_diag_on, true);
 	if (flags & HTFG_SENSOR_F_DIAG_OFF)
@@ -434,6 +537,12 @@ void htg_sensor_op_ctrl(struct htfg_op *kop)
 		WRITE_ONCE(htg_sensor_test_on, true);
 	if (flags & HTFG_SENSOR_F_TEST_OFF)
 		WRITE_ONCE(htg_sensor_test_on, false);
+	if (flags & HTFG_SENSOR_F_SWEEP_ON) {
+		WRITE_ONCE(htg_sensor_sweep_on, true);
+		htg_sensor_pocket_sweep_seq = 0;
+	}
+	if (flags & HTFG_SENSOR_F_SWEEP_OFF)
+		WRITE_ONCE(htg_sensor_sweep_on, false);
 
 	on = READ_ONCE(htg_sensor_diag_on);
 	htg_sensor_status.size = HTFG_SENSOR_STATUS_SIZE;

@@ -581,8 +581,13 @@ struct htfg_cam_status {
  * 回用户缓冲；时间戳/类型/accuracy/事件条数/未使用 word/非 DATA 事件
  * 保持原样。TEST_OFF 关闭。该模式仅用于真机链路与映射标定。
  *
+ * Phase 1.5 校准扫描：SWEEP_ON 开启后，1/35/4/16/2/14 按事件时间戳
+ * 秒槽循环 10 组测试向量；124 POCKET 按事件序号写 word0=0..9、
+ * word1=100+idx、word2=200+idx。SWEEP_OFF 关闭。
+ *
  * SENSOR_CTRL（op 21）：buf=struct htfg_sensor_cfg，len>=8；
- *   flags = RESET / DIAG_ON / DIAG_OFF / TEST_ON / TEST_OFF；
+ *   flags = RESET / DIAG_ON / DIAG_OFF / TEST_ON / TEST_OFF /
+ *           SWEEP_ON / SWEEP_OFF；
  *   出 count=当前是否诊断开启。
  * SENSOR_STATUS（op 22）：buf=struct htfg_sensor_status，
  *   len>=HTFG_SENSOR_STATUS_SIZE；出 count=HTFG_SENSOR_STATUS_SIZE。
@@ -595,11 +600,21 @@ struct htfg_cam_status {
 #define HTFG_SENSOR_F_DIAG_OFF	(1u << 2)	/* 关闭诊断采样 */
 #define HTFG_SENSOR_F_TEST_ON	(1u << 3)	/* Phase 1 固定测试值改写开 */
 #define HTFG_SENSOR_F_TEST_OFF	(1u << 4)	/* Phase 1 固定测试值改写关 */
+/*
+ * Phase 1.5 校准扫描（真机标定用，验证完成后关闭）：
+ * 连续类 1/35/4/16/2/14 按事件时间戳每秒切换一组测试向量（10 秒循环，
+ * 向量见 htg_sensor.c）；124 POCKET 按事件序号输出 word0=0..9、
+ * word1=100+idx、word2=200+idx，供 App 端反推 HAL 映射。
+ */
+#define HTFG_SENSOR_F_SWEEP_ON	(1u << 5)	/* 校准扫描开 */
+#define HTFG_SENSOR_F_SWEEP_OFF	(1u << 6)	/* 校准扫描关 */
 #define HTFG_SENSOR_F_ALL	(HTFG_SENSOR_F_RESET | \
 				 HTFG_SENSOR_F_DIAG_ON | \
 				 HTFG_SENSOR_F_DIAG_OFF | \
 				 HTFG_SENSOR_F_TEST_ON | \
-				 HTFG_SENSOR_F_TEST_OFF)
+				 HTFG_SENSOR_F_TEST_OFF | \
+				 HTFG_SENSOR_F_SWEEP_ON | \
+				 HTFG_SENSOR_F_SWEEP_OFF)
 
 #define HTFG_SENSOR_CFG_SIZE	8	/* sizeof(struct htfg_sensor_cfg) */
 #define HTFG_SENSOR_MAX_TYPES	256	/* hf_manager_event.sensor_type 为 u8 */
@@ -627,7 +642,8 @@ struct htfg_sensor_type_stat {
 	uint32_t interval_count;	/* 140 参与间隔统计的事件对数 */
 	uint32_t last_action;		/* 144 末条事件 action */
 	uint32_t last_accuracy;		/* 148 末条事件 accuracy */
-	uint32_t reserved[4];		/* 152..167 预留填 0 */
+	uint64_t last_data_ts;		/* 152 上一条 DATA_ACTION 时间戳（内部用） */
+	uint64_t reserved;		/* 160 预留填 0 */
 };
 
 struct htfg_sensor_status {
@@ -650,8 +666,8 @@ struct htfg_sensor_status {
 	uint32_t last_event_accuracy;	/* 76 最近一条事件 accuracy */
 	int32_t  last_event_words[HTFG_SENSOR_WORDS]; /* 80..111 最近 word[0..7] */
 	uint32_t copy_faults;		/* 112 copy_from_user 失败次数 */
-	uint32_t rewrite_events;	/* 116 Phase 1 测试改写成功事件数 */
-	uint32_t rewrite_faults;	/* 120 测试改写 copy_to_user 失败次数 */
+	uint32_t rewrite_events;	/* 116 Phase 1/1.5 改写成功事件数 */
+	uint32_t rewrite_faults;	/* 120 改写 copy_to_user 失败次数 */
 	uint32_t reserved;		/* 124 预留填 0 */
 	struct htfg_sensor_type_stat types[HTFG_SENSOR_MAX_TYPES]; /* 128.. */
 };
