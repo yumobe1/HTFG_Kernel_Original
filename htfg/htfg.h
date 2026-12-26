@@ -601,6 +601,8 @@ struct htfg_cam_status {
  *   flags=ON/OFF/RESET/QUERY；word[16] 原样写入合成事件；
  *   status_bits 返回 active 与符号解析/最近一次调用结果。
  */
+#define HTFG_OP_SENSOR_CTRL	21	/* 查询/重置/开关读流诊断 */
+#define HTFG_OP_SENSOR_STATUS	22	/* 读取传感器读流诊断状态 */
 #define HTFG_OP_SENSOR_EVTEST	23	/* Phase 2 前置事件注入探针 */
 
 #define HTFG_SENSOR_F_RESET	(1u << 0)	/* 清零计数与类型表 */
