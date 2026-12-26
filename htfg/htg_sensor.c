@@ -47,6 +47,7 @@
 #include <linux/math64.h>
 #include <linux/compiler.h>
 #include <linux/build_bug.h>
+#include <linux/stddef.h>
 #include <linux/htfg.h>
 
 #include "htg_sensor.h"
