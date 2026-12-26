@@ -685,7 +685,7 @@ struct htfg_sensor_evtest {
 	uint8_t  action;		/* 18 仅允许 DATA_ACTION(0) */
 	uint8_t  reserved0;		/* 19 填 0 */
 	int32_t  word[16];		/* 20..83 合成事件 word[16] */
-	uint32_t status_bits;		/* 84 出：ACTIVE/SYM_*/LAST_* 位图 */
+	uint32_t status_bits;		/* 84 出：ACTIVE / SYM / LAST 位图 */
 	uint32_t attempts;		/* 88 出：到期注入尝试次数 */
 	uint32_t call_ok;		/* 92 出：调用返回 0 次数 */
 	uint32_t eagain;		/* 96 出：调用返回 -EAGAIN 次数 */
