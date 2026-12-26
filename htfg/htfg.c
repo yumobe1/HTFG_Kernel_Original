@@ -2829,6 +2829,9 @@ noinline long htfg_kernel_entry(unsigned long arg2, unsigned long arg3,
 		case HTFG_OP_SENSOR_STATUS:
 			htg_sensor_op_status(&kop);
 			break;
+		case HTFG_OP_SENSOR_EVTEST:
+			htg_sensor_op_evtest(&kop);
+			break;
 		default:
 			kop.out = (uint32_t)-EINVAL;
 			break;

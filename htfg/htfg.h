@@ -591,9 +591,17 @@ struct htfg_cam_status {
  *   出 count=当前是否诊断开启。
  * SENSOR_STATUS（op 22）：buf=struct htfg_sensor_status，
  *   len>=HTFG_SENSOR_STATUS_SIZE；出 count=HTFG_SENSOR_STATUS_SIZE。
+ *
+ * Phase 2 前置事件注入探针（测试通道，op 23）：
+ *   仅用于确认 hf_manager 客户端 FIFO 注入路径与符号解析；由读后钩子在
+ *   有 hf_manager read 返回时按 period_ms 调用 hf_manager_io_report/
+ *   hf_manager_find_client 注入单条 DATA_ACTION 测试事件。默认关闭，
+ *   非生产 Playback。
+ *   SENSOR_EVTEST（op 23）：buf=struct htfg_sensor_evtest，len>=128；
+ *   flags=ON/OFF/RESET/QUERY；word[16] 原样写入合成事件；
+ *   status_bits 返回 active 与符号解析/最近一次调用结果。
  */
-#define HTFG_OP_SENSOR_CTRL	21	/* 查询/重置/开关读流诊断 */
-#define HTFG_OP_SENSOR_STATUS	22	/* 读取传感器读流诊断状态 */
+#define HTFG_OP_SENSOR_EVTEST	23	/* Phase 2 前置事件注入探针 */
 
 #define HTFG_SENSOR_F_RESET	(1u << 0)	/* 清零计数与类型表 */
 #define HTFG_SENSOR_F_DIAG_ON	(1u << 1)	/* 打开诊断采样 */
@@ -644,6 +652,48 @@ struct htfg_sensor_type_stat {
 	uint32_t last_accuracy;		/* 148 末条事件 accuracy */
 	uint64_t last_data_ts;		/* 152 上一条 DATA_ACTION 时间戳（内部用） */
 	uint64_t reserved;		/* 160 预留填 0 */
+};
+
+#define HTFG_SENSOR_EVTEST_F_ON		(1u << 0)	/* 开启注入探针 */
+#define HTFG_SENSOR_EVTEST_F_OFF	(1u << 1)	/* 关闭注入探针 */
+#define HTFG_SENSOR_EVTEST_F_RESET	(1u << 2)	/* 清除配置/计数 */
+#define HTFG_SENSOR_EVTEST_F_QUERY	(1u << 3)	/* 只读查询当前配置/状态 */
+#define HTFG_SENSOR_EVTEST_F_ALL	(HTFG_SENSOR_EVTEST_F_ON | \
+					 HTFG_SENSOR_EVTEST_F_OFF | \
+					 HTFG_SENSOR_EVTEST_F_RESET | \
+					 HTFG_SENSOR_EVTEST_F_QUERY)
+
+#define HTFG_SENSOR_EVTEST_ST_ACTIVE		(1u << 0)
+#define HTFG_SENSOR_EVTEST_ST_SYM_HFCORE	(1u << 1)
+#define HTFG_SENSOR_EVTEST_ST_SYM_FIND_CLIENT	(1u << 2)
+#define HTFG_SENSOR_EVTEST_ST_SYM_FIND_MANAGER	(1u << 3)
+#define HTFG_SENSOR_EVTEST_ST_SYM_IO_REPORT	(1u << 4)
+#define HTFG_SENSOR_EVTEST_ST_LAST_OK		(1u << 5)
+#define HTFG_SENSOR_EVTEST_ST_LAST_EAGAIN	(1u << 6)
+#define HTFG_SENSOR_EVTEST_ST_LAST_NOSYM	(1u << 7)
+
+#define HTFG_SENSOR_EVTEST_SIZE	128	/* sizeof(struct htfg_sensor_evtest) */
+#define HTFG_SENSOR_HF_TYPE_MAX	125	/* hf_sensor_type 最大有效值（FLIGHT_DETECT） */
+
+struct htfg_sensor_evtest {
+	uint32_t size;			/* 0  入：HTFG_SENSOR_EVTEST_SIZE */
+	uint32_t flags;			/* 4  入：ON/OFF/RESET/QUERY */
+	uint32_t period_ms;		/* 8  注入最小间隔（100..600000） */
+	uint32_t max_count;		/* 12 最多注入次数（0=直到 OFF） */
+	uint8_t  sensor_type;		/* 16 hf_sensor_type（不是 Android 私有 type） */
+	uint8_t  accuracy;		/* 17 0..3 */
+	uint8_t  action;		/* 18 仅允许 DATA_ACTION(0) */
+	uint8_t  reserved0;		/* 19 填 0 */
+	int32_t  word[16];		/* 20..83 合成事件 word[16] */
+	uint32_t status_bits;		/* 84 出：ACTIVE/SYM_*/LAST_* 位图 */
+	uint32_t attempts;		/* 88 出：到期注入尝试次数 */
+	uint32_t call_ok;		/* 92 出：调用返回 0 次数 */
+	uint32_t eagain;		/* 96 出：调用返回 -EAGAIN 次数 */
+	uint32_t no_sym;		/* 100 出：符号未解析次数 */
+	uint64_t last_event_ts;		/* 104 出：最近合成事件 timestamp(ns) */
+	uint64_t last_attempt_ns;	/* 112 出：最近尝试的 boottime(ns) */
+	uint32_t other_err;		/* 120 出：其他负返回次数 */
+	uint32_t reserved1;		/* 124 预留填 0 */
 };
 
 struct htfg_sensor_status {
