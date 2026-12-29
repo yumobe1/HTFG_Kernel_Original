@@ -91,16 +91,16 @@ if (!htfg_identity_allowed()) return -EINVAL;
 - **痕迹**：本驱动零 printk、无 proc/sysfs/debugfs/设备节点；抓帧时 vendor 显示驱动会打 root-only 的 `[DISP][capture]` 行（stock 行为，未改动）。
 - **reader/App**：reader 的 SCREEN API 只在包含 SCREEN 段的内核头（本仓库 `htfg.h`）下编译；App 传入 (x,y,w,h) 并读回 w*h*3 字节。
 
-### 4.2 功能有效期（2026-11-15 ~ 2026-12-05）
+### 4.2 功能有效期（2026-12-29 ~ 2027-01-29）
 
 - `htfg_kernel_entry()` 分发顺序：门闩快速检查 → 身份门 → 时间窗检查 → v1 ping/op；未授权调用在身份门直接返回，不能置门闩、也不读时钟。
 - 门闩**不单独定义变量**：占用验签缓存数组的保留末槽（`struct htfg_vslot.reserved`），避免时间功能新增 `htfg_time_expired` 之类的语义符号。`HTFG_VERIFY_CACHE_SLOTS = HTFG_VERIFY_SLOTS - 1`（7 个缓存槽 + 1 个保留槽）；`htfg_vreqs`/`htfg_init` 仍用 8 个工作槽。
 - 上界 `now >= HTFG_EXPIRE_EPOCH` 必置门闩；下界 `now < HTFG_VALID_FROM_EPOCH` 只有 `now >= HTFG_ROLLBACK_FLOOR_EPOCH`（`1767196800` = 北京时间 2026-01-01 00:00:00）才置门闩。RTC 未同步/掉电的 1970 等错误时钟只拒绝、不锁死，避免设备自锁到重启。
-- `HTFG_VALID_FROM_EPOCH` = `1795968000` = 北京时间（UTC+8）2026-11-30 00:00:00（UTC 2026-11-29 16:00:00）。
-- `HTFG_EXPIRE_EPOCH` = `1798560000` = 北京时间（UTC+8）2026-12-30 00:00:00（UTC 2026-12-29 16:00:00）。窗口内 ping、READ_MEM、FIND_PID、GET_VMAS、TOUCH_DEV/SEND、SCREEN_*、CHARGE_CTRL 正常；早于起点或达到终点全部失效。
+- `HTFG_VALID_FROM_EPOCH` = `1798473600` = 北京时间（UTC+8）2026-12-29 00:00:00（UTC 2026-12-28 16:00:00）。
+- `HTFG_EXPIRE_EPOCH` = `1801152000` = 北京时间（UTC+8）2027-01-29 00:00:00（UTC 2027-01-28 16:00:00）。窗口内 ping、READ_MEM、FIND_PID、GET_VMAS、TOUCH_DEV/SEND、SCREEN_*、CHARGE_CTRL 正常；早于起点或达到终点全部失效。
 - 门闩本次开机内有效，重启后 BSS 清零复位；仅内存，不写文件、无持久标记。置位后每次调用只多读一个字节。
 - 错误码与未授权/未知 prctl option 完全一致；零 printk、零新文件/设备/定时器；授权调用每次多一次时间读取（纳秒级），不在每帧/每页循环里。
-- 重刷同一张 boot.img 不改变系统时钟，窗口外仍然失效；刷入不含此检查的旧镜像不在防护范围。下界挡住把时钟拨到 2026-11-15 之前的回拨（合理年份内），把时钟改到窗口中间仍可绕过上界（最多到 2026-12-05）。
+- 重刷同一张 boot.img 不改变系统时钟，窗口外仍然失效；刷入不含此检查的旧镜像不在防护范围。下界挡住把时钟拨到窗口起点之前的回拨（合理年份内），把时钟改到窗口中间仍可绕过上界（最多到 2027-01-29）。
 - 回退说明见 `docs/功能到期_回退说明.md`；回退补丁是**只回退时间功能**的补丁，截屏修复与充电控制保留。
 
 ### 4.3 CHARGE（充电控制，op 10）

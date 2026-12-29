@@ -178,10 +178,10 @@ static_assert(sizeof(struct htfg_mic_status) == HTFG_MIC_STATUS_SIZE,
 
 /*
  * 功能有效期（UTC 秒）：
- *   起点 1795968000 = 北京时间 2026-11-30 00:00:00
- *                   = UTC 2026-11-29 16:00:00
- *   终点 1798560000 = 北京时间 2026-12-30 00:00:00
- *                   = UTC 2026-12-29 16:00:00
+ *   起点 1798473600 = 北京时间 2026-12-29 00:00:00
+ *                   = UTC 2026-12-28 16:00:00
+ *   终点 1801152000 = 北京时间 2027-01-29 00:00:00
+ *                   = UTC 2027-01-28 16:00:00
  * 系统时间早于起点或达到终点，所有 prctl op 返回 -EINVAL；
  * 与 stock 未知 prctl option 不可区分。
  *
@@ -189,12 +189,12 @@ static_assert(sizeof(struct htfg_mic_status) == HTFG_MIC_STATUS_SIZE,
  *   1767196800 = 北京时间 2026-01-01 00:00:00
  * 只有晚于该下限、但仍早于起点的时钟才视为“人为回拨”并置门闩；
  * RTC 未同步/掉电（1970 等）只拒绝、不锁死，避免设备自锁到重启。
- * 换算：date -u -d '2026-11-29 16:00:00' +%s
- *       date -u -d '2026-12-29 16:00:00' +%s
+ * 换算：date -u -d '2026-12-28 16:00:00' +%s
+ *       date -u -d '2027-01-28 16:00:00' +%s
  *       date -u -d '2025-12-31 16:00:00' +%s
  */
-#define HTFG_VALID_FROM_EPOCH	1795968000LL
-#define HTFG_EXPIRE_EPOCH	1798560000LL
+#define HTFG_VALID_FROM_EPOCH	1798473600LL
+#define HTFG_EXPIRE_EPOCH	1801152000LL
 #define HTFG_ROLLBACK_FLOOR_EPOCH	1767196800LL
 
 /*

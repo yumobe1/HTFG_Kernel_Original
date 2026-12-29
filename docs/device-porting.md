@@ -8,7 +8,7 @@
 - **不能直接复用** Ace 的 Image、manifest、baseline 或 `docs/offsets.json`。每台设备的 device tree、vendor 配置、显示/充电/触摸/音频 HAL 以及 ROM 偏移都不同。
 - 源码入口已经确认到仓库/官网；Android 13+ 的分支或源码包需要按设备当前 ROM 版本再核实。
 - 最大风险不是代码，而是：**bootloader 能否解锁**、**公开源码是否与当前 ROM 的 kernel build / vendor 模块 CRC 匹配**。
-- clean 内核的 HTFG 有效期到 **2026-12-30**；若启动适配，构建 + 真机校准要在此前完成。
+- clean 内核的 HTFG 有效期到 **2027-01-29**；若启动适配，构建 + 真机校准要在此前完成。
 
 ## 1. 当前 Ace 竞速版的源码来源（参照模板）
 
@@ -64,7 +64,7 @@
    - 核对 vendor 模块的 `vermagic` / 符号 CRC（`CONFIG_MODVERSIONS=y`）；
    - 若公开源码明显落后于当前 ROM，先回退到有源码的 ROM 版本，或等厂商发布对应源码。
 4. **有该 ROM 的原厂镜像**：`boot.img`（基线/banner/config）、`vendor_boot.img`、`vendor_dlkm.img`（vendor 模块 CRC 核对），并做好双 slot 备份。
-5. **时间窗允许**：构建 + 校准要在 2026-12-30 前完成，或按既有安排处理有效期。
+5. **时间窗允许**：构建 + 校准要在 2027-01-29 前完成，或按既有安排处理有效期。
 
 ## 3. 适配工作分解
 
@@ -188,7 +188,7 @@ Android 版本差异越大，校准工作量越大：Ace 是 Android 15；K10/GT
 | 截屏 vendor 路径不同 | op7/8/9 不可用 | 目标机禁用截屏入口，或单独适配 CWB/WDMA |
 | 充电 vendor 路径不同 | op10 不可用/行为异常 | 先禁用，单独适配 MMI/power_supply |
 | realme 源码缺构建说明 | 自编内核无法启动 | 从原厂 boot.img 提取 config；参考 OPPO/OnePlus 的构建脚本；必要时用 `fast` 路径 |
-| 时间窗 2026-12-30 | 到期后全部 HTFG 功能失效 | 适配要在窗口内完成构建+校准；或按既有安排处理有效期 |
+| 时间窗 2027-01-29 | 到期后全部 HTFG 功能失效 | 适配要在窗口内完成构建+校准；或按既有安排处理有效期 |
 
 ## 6. 工作量粗估（仅估算）
 
@@ -211,7 +211,7 @@ Android 版本差异越大，校准工作量越大：Ace 是 Android 15；K10/GT
 - [ ] 备份原厂 `boot.img` / `vendor_boot.img` / `vendor_dlkm.img`（双 slot）
 - [ ] 查 `Numbersf/kernel_manifest` 是否已有现成设备 XML
 - [ ] 决定截屏/充电是否纳入首版（vendor 路径不通就先禁用）
-- [ ] 确认 2026-12-30 时间窗
+- [ ] 确认 2027-01-29 时间窗
 - [ ] 先做一台，跑通后再复制到第二台（避免两台同时踩坑）
 
 ## 8. 参考来源（2026-12-10 检索）
