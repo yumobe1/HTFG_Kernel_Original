@@ -1,7 +1,7 @@
 # Sensor Phase 2 Step 3：M3 内核 Phase 2 详细设计（ABI / 播放 / 改写 / 事件 / 保底）
 
 日期：2026-12-30
-状态：设计定稿（待实现；实现后按 M3.1–M3.4 逐步真机验证）
+状态：M3.1/M3.2 已实现并真机验证通过（2026-12-30）；M3.3/M3.4 待实施
 
 ## 1. 范围与不变量
 
@@ -184,7 +184,9 @@ M2 必须在上传前按 Phase 1.5 名义比例把 App 浮点值编码成 vendor
    （两者互斥，文档约定勿同时开启）。
 3. 计算虚拟时间：`ts = ev.timestamp`；`ts >= anchor_real_ns` 时
    `v = base_virtual_ns + (ts - anchor_real_ns)`；否则为陈旧真实事件（连续类透传
-   `skipped_stale++`，事件型照常抑制）。
+   `skipped_stale++`，事件型照常抑制）。`last_real_ts_ns`（注入调度时钟）**只由
+   `action == 0`（DATA）事件推进**：FLUSH/BIAS/CALI 可带合成或陈旧时间戳，若参与
+   取 max 会把 v 拉飞、提前触发事件或提前 underrun（2026-12-30 审查修正）。
 4. **块推进与槽位选择**（2026-12-30 真机冒烟修正）：HAL 一次 read 内不同传感器
    类型的事件时间戳不保证全局有序（各类型 FIFO 内单调，跨类型可相差约一个采样
    周期）。因此不能仅按"当前事件时间"弹出队首块：
@@ -243,9 +245,18 @@ M2 必须在上传前按 Phase 1.5 名义比例把 App 浮点值编码成 vendor
   （2026-12-30：内核 `htfg.h`/`htg_sensor.c`/`htfg.c` + M2 `SensorWordCodec`/
   `SensorChunk` word 化已实现；首次真机冒烟 492 样本中 2 条跨 chunk 边界值不匹配
   ——根因=跨类型事件时间戳乱序导致块被过早弹出，已用 §4.2.4 槽位选择+500ms 弹出
-  宽限+游标回退修复，待复测）
+  宽限+游标回退修复；复测 `SensorKernelSmoke`：`checked=492 mismatched=0`、
+  `FALLBACK+underrun=1`、`RESULT: PASS`）
 - **M3.2**：事件注入（vendor report 路径）+ 事件型真实抑制 + 豁免环 +
-  注入时间戳单调。（代码已随 M3.1 写入，由 CTRL `F_EVENTS` 位门控，待 V5/V6 验证）
+  注入时间戳单调。（2026-12-30：内核 tick 改为跨全部保留槽位扫描到期事件，并在
+  连续事件处理/可能 underrun 前补发到期事件，避免块尾事件漏发；`SensorKernelEventSmokeTest`
+  真机 4 case 通过——walk(18/19/79/124，20 事件)、pickup(23/27/75/124，4)、
+  putdown(23/27/79/124，4)、stand_to_sit(82×2+124，3)：`injected==expected`、
+  `missing=0 extra=0`、`injectFail=0`、`suppressedTotal=52`、`RESULT: PASS`。
+  要点：one-shot 传感器（17/23/65619）标准 API 为 `TriggerEventListener` +
+  `requestTriggerSensor`（`registerListener` 返回 false，HAL 侧未 enable 会丢弃注入）；
+  真实事件抑制（`action=0xFF`）经 HAL 实测被忽略、播放窗口内无泄漏；17/81/83/125
+  当前素材无真实录制事件，待后续素材覆盖再验证）
 - **M3.3**：停止/耗尽时的轻量保底桥接（固定点整数：向量线性收敛到最新真实值，
   限每 read 计算量；无法安全桥接直接透传；状态 3 BRIDGING）；STOP 先出口桥接；
   出口丢弃陈旧缓存事件。

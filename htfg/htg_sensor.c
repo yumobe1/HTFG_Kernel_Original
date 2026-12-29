@@ -1019,7 +1019,12 @@ static bool htg_sensor_p2_process_event_locked(struct htg_sensor_event *ev,
 		return false;
 	}
 	ts = ev->timestamp > 0 ? (u64)ev->timestamp : 0;
-	if (ts > htg_sensor_p2_st.last_real_ts_ns)
+	/*
+	 * Only DATA_ACTION events advance the virtual clock.  FLUSH/BIAS/CALI
+	 * events can carry synthetic or stale timestamps; letting them move
+	 * last_real_ts_ns would jump v and fire events early or underrun.
+	 */
+	if (ev->action == 0 && ts > htg_sensor_p2_st.last_real_ts_ns)
 		htg_sensor_p2_st.last_real_ts_ns = ts;
 
 	if (ev->action == 0 && htg_sensor_p2_is_event_type(ev->sensor_type)) {

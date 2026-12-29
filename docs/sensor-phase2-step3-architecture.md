@@ -145,10 +145,11 @@
 4. 离线自测入口：`SensorRuntimeSelfTest` + `SensorRuntimeTestActivity`（主界面测试页 →「传感器 M2 自测」）。
 5. 正常入口/出口桥接生成与上传控制（待 M3 ABI）。
 
-### M3：内核 Phase 2（详细设计已定稿，见 `sensor-phase2-step3-m3-kernel.md`）
+### M3：内核 Phase 2（详细设计见 `sensor-phase2-step3-m3-kernel.md`；M3.1/M3.2 已真机验证通过 2026-12-30）
 1. 新 ABI（op 24 CTRL / 25 FEED / 26 STATUS）与 chunk 预缓冲/播放。
-2. 连续 12 类改写与事件注入/抑制。
-3. 轻量保底桥接与透传兜底。
+2. 连续 12 类改写与事件注入/抑制。（M3.1 连续类 + 耗尽/停止透传、M3.2 事件注入/抑制/
+   one-shot TriggerEventListener 链路均真机 PASS）
+3. 轻量保底桥接与透传兜底。（待 M3.3）
 4. 真机验证矩阵（连续、事件、启停、失联、耗尽、非目标传感器不受影响）。
    分 M3.1（连续类改写）/ M3.2（事件）/ M3.3（保底桥接）/ M3.4（M2 上传 + 全量验证）。
 
