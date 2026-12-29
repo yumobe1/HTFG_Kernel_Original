@@ -300,3 +300,116 @@ find_client(&hfcore, &event);
    workqueue 红线例外；
 3. 本探针仅用于可行性验证，正式 Phase 2 的 `.htfgclip` event schedule 与
    生产 ABI 另行设计，不复用此测试 op 的固定语义。
+
+### 7.1 P2.0 真机结果（2026-12-26，已通过）
+
+设备：OnePlus PGZ110（Android 15），MyApplication targetSdk 29，`ACTIVITY_RECOGNITION`
+已授权。数据：`calib_out/sensor_probe_v2/android35_targetSdk29_ar1_gms0/`。
+
+- 符号解析：`symHfcore=true`、`symIoReport=true`、`symFindClient=false`、
+  `symFindManager=false`；因此实际走的是 `hf_core.manager_list` 首个 manager +
+  `hf_manager_io_report()` 回退路径（`hf_manager_io_report` 只使用
+  `manager->core`，即全局 `hfcore`，因此首个 manager 即可用）。
+- 测试 A（连续采样 + 注入）：ON 后 `run_static_20261226_165902_988` 收到
+  type17 trigger 事件 `v0=1`，回调延迟约 5.76ms；`attempts=41`、`callOk=41`、
+  `eagain/noSym/otherErr=0`。ON 前基线 `run_static_20261226_165632_070` 无 type17。
+  仅收到 1 条是 one-shot 语义（framework 收到一次触发后自动取消 trigger 订阅）。
+- 测试 B（仅订阅 type17，5s）：`normalRegistered=false`（one-shot 不允许普通
+  registerListener，符合预期）、`triggerRequested=true`；`attempts=2`、`callOk=2`、
+  `triggerCount=1`、`v0=1`（延迟约 8.72ms）。说明仅事件型传感器时 HAL 仍会触发
+  `hf_manager read()`，读后钩子有执行机会。
+- 结论：方案 A 可行；当前场景不需要 poll hook 或 timer/workqueue 例外。
+- 遗留：需要验证其余事件型传感器（18/19/23/27/65611/65617/65618/65619/
+  33171034/33171075/33171083）的投递与 `word[]` 语义，以及长时间静止/熄屏时
+  HAL 的 read 节奏 → P2.1/P2.2。
+
+### 7.2 P2.1 多类型与 P2.2 长时静止验证（已实现，待真机）
+
+MyApplication `SensorProbeActivity` 新增两个自动探针按钮（内核 op23 无需改动）：
+
+- **P2.1 多类型事件探针**：遍历当前 App 可见的全部事件型传感器（Android type
+  17/18/19/23/27/65611/65617/65618/65619/33171034/33171075/33171083，映射到
+  hf type 17/18/19/23/27/75/81/82/83/79/124/125；type18 两条都测），每个传感器：
+  尝试 `registerListener`，trigger 候选（one-shot/special-trigger/17/18/23/65611/
+  65617/65619）额外 `requestTriggerSensor`；op23 ON `word0=1` 每 1s、观察 3s；
+  随后 QUERY + OFF，记录注册返回值、`attempts/callOk`、收到事件及 `word[]` 值。
+  输出：`multi_event_probe_<ts>/summary.json` + `events/*.csv`，每个传感器带
+  `verdict`（`delivered` / `attempted_not_delivered` / `no_read_attempt` /
+  `inject_error`）。
+- **P2.2 长时静止探针**：阶段 A 仅订阅 type17(trigger)，阶段 B 仅订阅
+  type27(on-change)，各 30s，op23 `max_count=0` 持续到 OFF；每 5s QUERY 记录
+  `attempts` 轨迹、`screenInteractive` 和事件计数；可在阶段 B 中途按电源键熄屏，
+  观察无真实事件时 HAL 是只在 enable 时 read 还是持续 read。
+  输出：`long_event_probe_<ts>/summary.json` + `events/*.csv`。
+- **P2.2(WL)**：同 P2.2，但探针持 `PARTIAL_WAKE_LOCK`（90s 上限）并启动
+  `SensorProbeFgService` 前台服务，用于区分“熄屏本身”与“熄屏后 CPU suspend
+  冻结 App/HAL 线程”；输出目录 `long_event_probe_wl_<ts>/`，summary 新增
+  `holdWakeLock`、`ignoringBatteryOptimizations`、`foregroundServiceStarted`。
+- **P2.3 白名单申请按钮**：
+  - “申请忽略电池优化白名单”：调用 `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`
+    弹出系统授权框（Manifest 已含 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`）；
+  - “打开应用详情/耗电管理”：打开 `ACTION_APPLICATION_DETAILS_SETTINGS`，ColorOS
+    下需手动设置“允许后台运行/耗电管理不受限制”；
+  - P2.2(WL) 启动日志与 summary 会记录当时的 `ignoringBatteryOptimizations` 状态。
+
+### 7.3 亮屏与无 WL 熄屏结果（2026-12-26）
+
+- 亮屏 P2.2：阶段 A type17 `attempts` 3→5→8→10→13→15；阶段 B type27
+  `attempts` 同样持续增长，normal 事件 5→7→10→12→15→17。说明亮屏静止下
+  HAL 读取持续存在（也包含注入事件唤醒 poll 的自维持效应）。
+- 无 wakelock 熄屏 P2.2：App 工作线程在 `elapsedMs` 10.4s→68.2s 被系统冻结
+  （CPU suspend），仅两个熄屏快照；阶段 A `attempts` 3→3→4（68s 唤醒后），
+  阶段 B 实际在唤醒后亮屏执行。结论：普通 App 熄屏挂起时读后钩子无执行机会；
+  需用 P2.2(WL) 进一步区分熄屏本身 vs CPU suspend。
+- ColorOS 冻结实证：拿掉 WL 条件后系统在熄屏约 10.6s 触发
+  `OplusHansManager SM_EVENT_LCD_OFF_UNIFIED_FREEZE`，冻结 uid 10375
+  （`freeze uid ... scene: LcdOff`）、强制释放 wakelock
+  （`OplusProxyWakeLock ... FroceReleaseWakeLock`）、并
+  `setSensorAccessState uid=10375 state=0` 禁用传感器访问。即使经 `run-as`
+  启动 `SensorProbeFgService`、`cmd deviceidle whitelist +pkg`、
+  `key_freeze_app_list`、standby bucket 也仍被冻结。因此普通第三方 App
+  熄屏约 10s 后即不可读取；P2.2(WL) 需配合 P2.3 白名单申请/ColorOS
+  手动“允许后台运行”后再复测。
+
+### 7.4 白名单+WL 熄屏复测结果（2026-12-27，清洁数据）
+
+条件：MyApplication 已完成 P2.3 白名单授权（忽略电池优化 + ColorOS 手动允许
+后台运行）；P2.2(WL) 启动 `SensorProbeFgService` + `PARTIAL_WAKE_LOCK`；
+`summary.json` 记录 `ignoringBatteryOptimizations=true`、
+`foregroundServiceStarted=true`、`holdWakeLock=true`；全程 12 个快照
+`screenInteractive=false`，快照间隔严格 5s（线程未冻结、未暂停）。logcat 中仅
+`com.baidu.input_oppo` 被 LcdOff 冻结，uid 10375 未冻结、无
+`setSensorAccessState` 限制。
+
+数据：`calib_out/sensor_probe_v2/android35_targetSdk29_ar1_gms0/long_event_probe_wl_20261227_001245_983/`
+
+- 阶段 A（仅 type17 trigger，30s）：`attempts=0`、`callOk=0`、`triggerCount=0`；
+  30s 内没有一次 `hf_manager read()` 返回 → 读后钩子无执行机会，合成事件 0 条。
+- 阶段 B（仅 type27 on-change，30s）：`attempts=1`、`callOk=1`；
+  App 收到 2 条事件：首条为 enable 时的真实事件 `v0=4.0`，第二条为注入的合成
+  事件 `v0=1.0`（延迟约 2.9ms）；之后 25s 无更多 read、无更多事件。
+- 结论：即使 App 未被冻结、CPU 保持运行、能正常调度，**熄屏静止且无真实事件时，
+  HAL 仅在 enable 初期有有限 read，随后无持续 read**；仅靠 read 后钩子无法在
+  熄屏静止期间持续合成事件，只能产生至多一次初始事件。若 Phase 2 要覆盖
+  “白名单 App 熄屏静置仍持续收事件”，需要内核侧主动事件驱动源（timer/workqueue
+  等，需用户批准红线例外）；若只覆盖亮屏/前台或目标 App 熄屏被系统冻结的场景，
+  当前读后注入方案成立。
+
+## 8. 结论与待决
+
+- 亮屏/前台：13/13 事件型传感器均可经 `hf_manager_io_report` 回退路径投递，
+  `word0=1` 可送达 App，链路成立。
+- 熄屏静止：普通 App 会被 ColorOS 冻结；即使白名单 + WL 不被冻结，HAL 也无持续
+  read，读后钩子无法持续合成事件。
+- **用户决策（2026-12-27）：采用方案 1**，不批准新增内核主动事件驱动源
+  （timer/workqueue/wakeup），维持 read 后钩子路线；不突破现有红线。
+- **正式覆盖边界**：
+  1. 亮屏/前台（含任何出现 `hf_manager read()` 的场景）：连续 12 类 + 事件型
+     13/13 均可投递/改写，事件型在亮屏长时静止可由注入事件自维持；
+  2. 熄屏静止且无真实事件时：HAL 无持续 read，事件型不保证持续合成（最多
+     enable 初期一次）；普通 App 被 ColorOS 冻结本身也读不到数据，与真实手持
+     系统行为一致；
+  3. 例外缺口：熄屏 + 白名单/保活 App 未被冻结且持续运行、依赖事件型传感器的
+     场景不在覆盖范围；若未来出现此需求再单独评估受限例外。
+- 后续 Step 2/3/4 按方案 1 推进：事件 schedule 随 read 机会投递，不设计绝对时间
+  主动触发。

@@ -44,7 +44,9 @@
 #include <linux/string.h>
 #include <linux/kallsyms.h>
 #include <linux/vmalloc.h>
+#include <linux/slab.h>
 #include <linux/math64.h>
+#include <linux/crc32.h>
 #include <linux/compiler.h>
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
@@ -79,6 +81,114 @@ static_assert(offsetof(struct htfg_sensor_evtest, status_bits) == 84,
 	      "htfg_sensor_evtest status_bits offset mismatch");
 static_assert(offsetof(struct htfg_sensor_evtest, last_attempt_ns) == 112,
 	      "htfg_sensor_evtest last_attempt_ns offset mismatch");
+static_assert(sizeof(struct htfg_sensor_p2_ctrl) == HTFG_SENSOR_P2_CTRL_SIZE,
+	      "htfg_sensor_p2_ctrl size mismatch");
+static_assert(sizeof(struct htfg_sensor_p2_status) == HTFG_SENSOR_P2_STATUS_SIZE,
+	      "htfg_sensor_p2_status size mismatch");
+
+/*
+ * Phase 2C chunk wire format (little-endian, layout identical to M2
+ * SensorChunk.java; numeric payloads are vendor fixed-point int32 words,
+ * the kernel does no floating point).
+ */
+struct htg_p2_chunk_hdr {
+	char magic[4];
+	s32 version;
+	s32 header_size;
+	s32 block_count;
+	s64 chunk_id;
+	s64 start_virtual_ns;
+	s64 duration_ns;
+	s32 event_count;
+	s32 flags;
+	s32 payload_length;
+	u32 payload_crc32;
+	s32 reserved[2];
+} __packed;
+
+struct htg_p2_block_hdr {
+	s32 type;
+	s32 record_count;
+	s32 record_size;
+	s32 reserved;
+} __packed;
+
+struct htg_p2_cont_rec {
+	s64 rel_ns;
+	s32 accuracy;
+	s32 value_count;
+	s32 word[6];
+} __packed;
+
+struct htg_p2_event_rec {
+	s64 rel_ns;
+	s32 android_type;
+	s32 hf_type;
+	s32 reporting_mode;
+	s32 wakeup;
+	s32 accuracy;
+	s32 api;
+	s32 value_count;
+	s32 word[16];
+} __packed;
+
+static_assert(sizeof(struct htg_p2_chunk_hdr) == 64,
+	      "p2 chunk header size mismatch");
+static_assert(sizeof(struct htg_p2_block_hdr) == 16,
+	      "p2 block header size mismatch");
+static_assert(sizeof(struct htg_p2_cont_rec) == 40,
+	      "p2 continuous record size mismatch");
+static_assert(sizeof(struct htg_p2_event_rec) == 100,
+	      "p2 event record size mismatch");
+
+#define HTG_SENSOR_P2_CONT_NUM	12
+#define HTG_P2_EVENT_BLOCK_TYPE	((s32)0xFFFFFFFF)
+
+static const u8 htg_sensor_p2_cont_types[HTG_SENSOR_P2_CONT_NUM] = {
+	1, 2, 3, 4, 9, 10, 11, 14, 15, 16, 20, 35
+};
+
+struct htg_p2_block {
+	s32 type;
+	u32 rec_size;
+	u32 count;
+	u32 data_off;	/* offset from slot->buf start */
+	u32 cur;	/* continuous sample cursor */
+	u32 ev_cur;	/* event cursor */
+};
+
+struct htg_p2_slot {
+	u8 *buf;
+	u32 len;
+	s64 start_vns;
+	s64 duration_ns;
+	u64 chunk_id;
+	u32 flags;
+	u32 block_count;
+	struct htg_p2_block blocks[HTFG_SENSOR_P2_MAX_BLOCKS];
+};
+
+struct htg_p2_inj_mark {
+	u64 ts;
+	u8 type;
+	u8 valid;
+};
+
+/* Phase 2C playback state; all protected by htg_sensor_lock. */
+static u32 htg_sensor_p2_state = HTFG_SENSOR_P2_ST_IDLE;
+static u32 htg_sensor_p2_flags;
+static u64 htg_sensor_p2_anchor_ns;
+static s64 htg_sensor_p2_base_vns;
+static struct htg_p2_slot htg_sensor_p2_slots[HTFG_SENSOR_P2_SLOTS];
+static u32 htg_sensor_p2_ring;
+static bool htg_sensor_p2_feed_cont;
+static s64 htg_sensor_p2_next_vns;
+static u64 htg_sensor_p2_next_chunk_id;
+static u64 htg_sensor_p2_last_inj_ts[HTFG_SENSOR_HF_TYPE_MAX + 1];
+static struct htg_p2_inj_mark htg_sensor_p2_inj_ring[HTFG_SENSOR_P2_INJ_RING];
+static u32 htg_sensor_p2_inj_idx;
+static void *htg_sensor_p2_manager;
+static struct htfg_sensor_p2_status htg_sensor_p2_st;
 
 static DEFINE_MUTEX(htg_sensor_lock);
 static bool htg_sensor_diag_on;
@@ -622,10 +732,432 @@ static void htg_sensor_evtest_tick_locked(u64 now_ns)
 }
 
 /*
+ * Phase 2C: chunk playback helpers.  All *_locked helpers must be called
+ * with htg_sensor_lock held.
+ */
+static bool htg_sensor_p2_is_cont_type(u32 type)
+{
+	int i;
+
+	for (i = 0; i < HTG_SENSOR_P2_CONT_NUM; i++)
+		if (htg_sensor_p2_cont_types[i] == type)
+			return true;
+	return false;
+}
+
+static bool htg_sensor_p2_is_event_type(u8 type)
+{
+	switch (type) {
+	case 17: case 18: case 19: case 23: case 27:
+	case 75: case 79: case 81: case 82: case 83:
+	case 124: case 125:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static void htg_sensor_p2_free_slots_locked(void)
+{
+	u32 i;
+
+	for (i = 0; i < htg_sensor_p2_ring; i++) {
+		vfree(htg_sensor_p2_slots[i].buf);
+		memset(&htg_sensor_p2_slots[i], 0, sizeof(htg_sensor_p2_slots[i]));
+	}
+	htg_sensor_p2_ring = 0;
+}
+
+static void htg_sensor_p2_stop_locked(void)
+{
+	htg_sensor_p2_free_slots_locked();
+	htg_sensor_p2_state = HTFG_SENSOR_P2_ST_IDLE;
+	htg_sensor_p2_feed_cont = false;
+	htg_sensor_p2_flags = 0;
+	htg_sensor_p2_anchor_ns = 0;
+	htg_sensor_p2_base_vns = 0;
+	htg_sensor_p2_next_vns = 0;
+	htg_sensor_p2_next_chunk_id = 0;
+	htg_sensor_p2_manager = NULL;
+}
+
+static void htg_sensor_p2_clear_counters_locked(void)
+{
+	htg_sensor_p2_st.chunk_id = ~0ULL;
+	htg_sensor_p2_st.anchor_real_ns = 0;
+	htg_sensor_p2_st.virtual_now_ns = 0;
+	htg_sensor_p2_st.last_real_ts_ns = 0;
+	htg_sensor_p2_st.started_chunks = 0;
+	htg_sensor_p2_st.completed_chunks = 0;
+	htg_sensor_p2_st.rewritten_events = 0;
+	htg_sensor_p2_st.injected_events = 0;
+	htg_sensor_p2_st.suppressed_events = 0;
+	htg_sensor_p2_st.inject_fail = 0;
+	htg_sensor_p2_st.underrun = 0;
+	htg_sensor_p2_st.skipped_stale = 0;
+	htg_sensor_p2_st.last_err = 0;
+}
+
+static int htg_sensor_p2_parse(const u8 *buf, u32 len, struct htg_p2_slot *meta)
+{
+	const struct htg_p2_chunk_hdr *hdr =
+		(const struct htg_p2_chunk_hdr *)buf;
+	u32 pos, nblocks = 0, nevents = 0;
+	bool seen_events = false;
+	u64 crc;
+
+	if (len < sizeof(*hdr) || len > HTFG_SENSOR_P2_MAX_CHUNK)
+		return -EINVAL;
+	if (memcmp(hdr->magic, "HTGC", 4) != 0)
+		return -EINVAL;
+	if (hdr->version != 1 || hdr->header_size != (s32)sizeof(*hdr))
+		return -EINVAL;
+	if (hdr->payload_length < 0 ||
+	    (u32)hdr->payload_length != len - (u32)sizeof(*hdr))
+		return -EINVAL;
+	if (hdr->block_count <= 0 ||
+	    hdr->block_count > HTFG_SENSOR_P2_MAX_BLOCKS)
+		return -EINVAL;
+	if (hdr->event_count < 0)
+		return -EINVAL;
+	if (hdr->flags & ~((1 << 0) | (1 << 1)))
+		return -EINVAL;
+	if (hdr->duration_ns <= 0 ||
+	    hdr->duration_ns > (s64)24 * 60 * 60 * 1000000000LL)
+		return -EINVAL;
+
+	crc = crc32_le(~0u, buf + sizeof(*hdr),
+		       (size_t)hdr->payload_length) ^ ~0u;
+	if (crc != hdr->payload_crc32)
+		return -EINVAL;
+
+	meta->buf = NULL;
+	meta->len = len;
+	meta->chunk_id = (u64)hdr->chunk_id;
+	meta->start_vns = hdr->start_virtual_ns;
+	meta->duration_ns = hdr->duration_ns;
+	meta->flags = (u32)hdr->flags;
+	meta->block_count = 0;
+
+	pos = sizeof(*hdr);
+	while (pos < len) {
+		const struct htg_p2_block_hdr *bh;
+		u64 bytes;
+		u32 j;
+		s64 prev = -1;
+
+		if (len - pos < sizeof(*bh))
+			return -EINVAL;
+		bh = (const struct htg_p2_block_hdr *)(buf + pos);
+		pos += sizeof(*bh);
+		if (bh->record_count < 0 || bh->record_size <= 0)
+			return -EINVAL;
+		bytes = (u64)(u32)bh->record_count * (u64)(u32)bh->record_size;
+		if (bytes > (u64)(len - pos))
+			return -EINVAL;
+		if (nblocks >= HTFG_SENSOR_P2_MAX_BLOCKS)
+			return -EINVAL;
+
+		if (bh->type == HTG_P2_EVENT_BLOCK_TYPE) {
+			if (seen_events || bh->record_size != 100)
+				return -EINVAL;
+			seen_events = true;
+			for (j = 0; j < (u32)bh->record_count; j++) {
+				const struct htg_p2_event_rec *r =
+					(const struct htg_p2_event_rec *)
+					(buf + pos + (size_t)j * 100);
+				if (r->rel_ns < 0 ||
+				    r->rel_ns >= hdr->duration_ns)
+					return -EINVAL;
+				if (prev >= 0 && r->rel_ns < prev)
+					return -EINVAL;
+				prev = r->rel_ns;
+				if (r->hf_type < 1 ||
+				    r->hf_type > HTFG_SENSOR_HF_TYPE_MAX)
+					return -EINVAL;
+				if (r->value_count < 0 || r->value_count > 16)
+					return -EINVAL;
+			}
+			nevents += (u32)bh->record_count;
+		} else {
+			u32 k;
+
+			if (!htg_sensor_p2_is_cont_type((u32)bh->type))
+				return -EINVAL;
+			if (bh->record_size != 40)
+				return -EINVAL;
+			for (k = 0; k < nblocks; k++)
+				if (meta->blocks[k].type == bh->type)
+					return -EINVAL;
+			for (j = 0; j < (u32)bh->record_count; j++) {
+				const struct htg_p2_cont_rec *r =
+					(const struct htg_p2_cont_rec *)
+					(buf + pos + (size_t)j * 40);
+				if (r->rel_ns < 0 ||
+				    r->rel_ns >= hdr->duration_ns)
+					return -EINVAL;
+				if (prev >= 0 && r->rel_ns < prev)
+					return -EINVAL;
+				prev = r->rel_ns;
+				if (r->value_count < 0 || r->value_count > 6)
+					return -EINVAL;
+			}
+		}
+
+		meta->blocks[nblocks].type = bh->type;
+		meta->blocks[nblocks].rec_size = (u32)bh->record_size;
+		meta->blocks[nblocks].count = (u32)bh->record_count;
+		meta->blocks[nblocks].data_off = pos;
+		meta->blocks[nblocks].cur = 0;
+		meta->blocks[nblocks].ev_cur = 0;
+		nblocks++;
+		pos += (u32)bytes;
+	}
+	if (pos != len || nblocks != (u32)hdr->block_count)
+		return -EINVAL;
+	if (nevents != (u32)hdr->event_count)
+		return -EINVAL;
+	meta->block_count = nblocks;
+	return 0;
+}
+
+static int htg_sensor_p2_advance_locked(s64 v)
+{
+	while (htg_sensor_p2_ring > 0) {
+		struct htg_p2_slot *s = &htg_sensor_p2_slots[0];
+
+		if (v < s->start_vns + s->duration_ns)
+			return 0;
+		htg_sensor_p2_st.completed_chunks++;
+		vfree(s->buf);
+		htg_sensor_p2_ring--;
+		if (htg_sensor_p2_ring > 0) {
+			memmove(&htg_sensor_p2_slots[0],
+				&htg_sensor_p2_slots[1],
+				htg_sensor_p2_ring *
+					sizeof(htg_sensor_p2_slots[0]));
+			htg_sensor_p2_st.started_chunks++;
+			htg_sensor_p2_st.chunk_id =
+				htg_sensor_p2_slots[0].chunk_id;
+		}
+		memset(&htg_sensor_p2_slots[htg_sensor_p2_ring], 0,
+		       sizeof(htg_sensor_p2_slots[0]));
+	}
+	htg_sensor_p2_st.underrun++;
+	htg_sensor_p2_st.chunk_id = ~0ULL;
+	htg_sensor_p2_state = HTFG_SENSOR_P2_ST_FALLBACK;
+	htg_sensor_p2_feed_cont = false;
+	return -ENODATA;
+}
+
+static struct htg_p2_block *htg_sensor_p2_find_block(struct htg_p2_slot *s,
+						     s32 type)
+{
+	u32 i;
+
+	for (i = 0; i < s->block_count; i++)
+		if (s->blocks[i].type == type)
+			return &s->blocks[i];
+	return NULL;
+}
+
+static bool htg_sensor_p2_inj_mark_find_locked(u8 type, u64 ts)
+{
+	u32 i;
+
+	for (i = 0; i < HTFG_SENSOR_P2_INJ_RING; i++) {
+		if (htg_sensor_p2_inj_ring[i].valid &&
+		    htg_sensor_p2_inj_ring[i].type == type &&
+		    htg_sensor_p2_inj_ring[i].ts == ts)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Process one 76-byte event while PLAYING.  Returns true when the event was
+ * modified and must be written back with copy_to_user.  On underrun *p2_on
+ * is cleared and the rest of the buffer is passed through unchanged.
+ */
+static bool htg_sensor_p2_process_event_locked(struct htg_sensor_event *ev,
+					       bool *p2_on)
+{
+	u64 ts;
+	s64 v, rel;
+	struct htg_p2_slot *s;
+	struct htg_p2_block *b;
+	const struct htg_p2_cont_rec *r;
+	u32 k;
+
+	if (htg_sensor_p2_state != HTFG_SENSOR_P2_ST_PLAYING) {
+		*p2_on = false;
+		return false;
+	}
+	ts = ev->timestamp > 0 ? (u64)ev->timestamp : 0;
+	if (ts > htg_sensor_p2_st.last_real_ts_ns)
+		htg_sensor_p2_st.last_real_ts_ns = ts;
+
+	if (ev->action == 0 && htg_sensor_p2_is_event_type(ev->sensor_type)) {
+		if (!(htg_sensor_p2_flags & HTFG_SENSOR_P2_F_EVENTS))
+			return false;
+		if (htg_sensor_p2_inj_mark_find_locked(ev->sensor_type, ts))
+			return false;
+		ev->action = HTFG_SENSOR_P2_SUPPRESS_ACTION;
+		htg_sensor_p2_st.suppressed_events++;
+		return true;
+	}
+
+	if (ev->action != 0 || !htg_sensor_p2_is_cont_type(ev->sensor_type))
+		return false;
+	if (ts < htg_sensor_p2_anchor_ns) {
+		htg_sensor_p2_st.skipped_stale++;
+		return false;
+	}
+	v = htg_sensor_p2_base_vns + (s64)(ts - htg_sensor_p2_anchor_ns);
+	if (htg_sensor_p2_advance_locked(v) < 0) {
+		*p2_on = false;
+		return false;
+	}
+	s = &htg_sensor_p2_slots[0];
+	htg_sensor_p2_st.virtual_now_ns = (u64)(v - htg_sensor_p2_base_vns);
+	b = htg_sensor_p2_find_block(s, ev->sensor_type);
+	if (!b || b->count == 0)
+		return false;
+	rel = v - s->start_vns;
+	if (rel < 0)
+		rel = 0;
+	while (b->cur + 1 < b->count) {
+		const struct htg_p2_cont_rec *next =
+			(const struct htg_p2_cont_rec *)(s->buf + b->data_off +
+				(size_t)(b->cur + 1) * b->rec_size);
+
+		if (next->rel_ns > rel)
+			break;
+		b->cur++;
+	}
+	r = (const struct htg_p2_cont_rec *)(s->buf + b->data_off +
+					     (size_t)b->cur * b->rec_size);
+	for (k = 0; k < (u32)r->value_count && k < 6; k++)
+		ev->word[k] = r->word[k];
+	htg_sensor_p2_st.rewritten_events++;
+	return true;
+}
+
+static int htg_sensor_p2_call_inject_locked(struct htg_sensor_event *ev)
+{
+	htg_hf_find_client_fn find_client;
+	htg_hf_find_manager_fn find_manager;
+	htg_hf_io_report_fn io_report;
+	void *core;
+	void *manager;
+
+	core = (void *)READ_ONCE(htg_sensor_hfcore);
+	find_client =
+		(htg_hf_find_client_fn)READ_ONCE(htg_sensor_hf_find_client);
+	find_manager =
+		(htg_hf_find_manager_fn)READ_ONCE(htg_sensor_hf_find_manager);
+	io_report = (htg_hf_io_report_fn)READ_ONCE(htg_sensor_hf_io_report);
+
+	if (core && find_client)
+		return htg_sensor_call_find_client(find_client, core, ev);
+	if (core && io_report) {
+		manager = READ_ONCE(htg_sensor_p2_manager);
+		if (!manager) {
+			if (find_manager)
+				manager = htg_sensor_call_find_manager(
+					find_manager, core, ev->sensor_type);
+			if (!manager)
+				manager = htg_sensor_hf_first_manager();
+			if (manager)
+				WRITE_ONCE(htg_sensor_p2_manager, manager);
+		}
+		if (!manager)
+			return -ENODEV;
+		return htg_sensor_call_io_report(io_report, manager, ev);
+	}
+	return -ENODEV;
+}
+
+static void htg_sensor_p2_tick_locked(void)
+{
+	u64 now;
+	s64 v;
+	struct htg_p2_slot *s;
+	struct htg_p2_block *eb = NULL;
+	u32 i;
+
+	if (htg_sensor_p2_state != HTFG_SENSOR_P2_ST_PLAYING)
+		return;
+	if (!(htg_sensor_p2_flags & HTFG_SENSOR_P2_F_EVENTS))
+		return;
+	now = ktime_get_boottime_ns();
+	if (htg_sensor_p2_st.last_real_ts_ns < htg_sensor_p2_anchor_ns)
+		return;
+	v = htg_sensor_p2_base_vns +
+	    (s64)(htg_sensor_p2_st.last_real_ts_ns -
+		  htg_sensor_p2_anchor_ns);
+	htg_sensor_p2_st.virtual_now_ns = (u64)(v - htg_sensor_p2_base_vns);
+	if (htg_sensor_p2_advance_locked(v) < 0)
+		return;
+	s = &htg_sensor_p2_slots[0];
+	for (i = 0; i < s->block_count; i++) {
+		if (s->blocks[i].type == HTG_P2_EVENT_BLOCK_TYPE) {
+			eb = &s->blocks[i];
+			break;
+		}
+	}
+	if (!eb)
+		return;
+	while (eb->ev_cur < eb->count) {
+		const struct htg_p2_event_rec *r =
+			(const struct htg_p2_event_rec *)
+			(s->buf + eb->data_off +
+			 (size_t)eb->ev_cur * eb->rec_size);
+		struct htg_sensor_event ev;
+		u64 ts;
+		int ret;
+
+		if (s->start_vns + r->rel_ns > v)
+			break;
+		ts = now;
+		if (ts <= htg_sensor_p2_last_inj_ts[r->hf_type])
+			ts = htg_sensor_p2_last_inj_ts[r->hf_type] + 1;
+		memset(&ev, 0, sizeof(ev));
+		ev.timestamp = (s64)ts;
+		ev.sensor_type = (u8)r->hf_type;
+		ev.accuracy = (u8)r->accuracy;
+		ev.action = 0;
+		memcpy(ev.word, r->word, sizeof(ev.word));
+		ret = htg_sensor_p2_call_inject_locked(&ev);
+		if (ret == 0) {
+			htg_sensor_p2_last_inj_ts[r->hf_type] = ts;
+			htg_sensor_p2_inj_ring[htg_sensor_p2_inj_idx].ts = ts;
+			htg_sensor_p2_inj_ring[htg_sensor_p2_inj_idx].type =
+				(u8)r->hf_type;
+			htg_sensor_p2_inj_ring[htg_sensor_p2_inj_idx].valid = 1;
+			htg_sensor_p2_inj_idx =
+				(htg_sensor_p2_inj_idx + 1) %
+				HTFG_SENSOR_P2_INJ_RING;
+			htg_sensor_p2_st.injected_events++;
+			eb->ev_cur++;
+		} else if (ret == -EAGAIN) {
+			htg_sensor_p2_st.inject_fail++;
+			break;
+		} else {
+			htg_sensor_p2_st.inject_fail++;
+			eb->ev_cur++;
+		}
+	}
+}
+
+/*
  * Called from vfs_read() after a successful file operation.  Runs in
  * process context; copy_from_user is allowed.  In Phase 0B diagnostics
  * mode it never modifies the buffer.  In Phase 1 TEST_ON mode it rewrites
  * only the defined words of DATA_ACTION target events with copy_to_user.
+ * In Phase 2C PLAYING mode it rewrites the continuous 12 types from the
+ * current chunk, optionally injects/suppresses event-type events, and
+ * falls back to passing real events through on underrun.
  */
 void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 {
@@ -635,6 +1167,8 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 	bool test_on;
 	bool sweep_on;
 	bool evtest_on;
+	bool p2_on;
+	bool p2_buf;
 	size_t len;
 	size_t off;
 	u64 start_ns;
@@ -645,7 +1179,9 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 	if ((!READ_ONCE(htg_sensor_diag_on) &&
 	     !READ_ONCE(htg_sensor_test_on) &&
 	     !READ_ONCE(htg_sensor_sweep_on) &&
-	     !READ_ONCE(htg_sensor_evtest_on)) || ret <= 0 || !buf)
+	     !READ_ONCE(htg_sensor_evtest_on) &&
+	     READ_ONCE(htg_sensor_p2_state) != HTFG_SENSOR_P2_ST_PLAYING) ||
+	    ret <= 0 || !buf)
 		return;
 
 	mode = htg_sensor_match(file);
@@ -658,7 +1194,9 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 	test_on = READ_ONCE(htg_sensor_test_on);
 	sweep_on = READ_ONCE(htg_sensor_sweep_on);
 	evtest_on = READ_ONCE(htg_sensor_evtest_on);
-	if (!diag_on && !test_on && !sweep_on && !evtest_on) {
+	p2_on = htg_sensor_p2_state == HTFG_SENSOR_P2_ST_PLAYING;
+	p2_buf = p2_on;
+	if (!diag_on && !test_on && !sweep_on && !evtest_on && !p2_on) {
 		mutex_unlock(&htg_sensor_lock);
 		return;
 	}
@@ -686,10 +1224,19 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 		{
 			bool rewritten = false;
 
-			if (sweep_on)
-				rewritten = htg_sensor_sweep_rewrite(&ev);
-			if (!rewritten && test_on)
-				rewritten = htg_sensor_test_rewrite(&ev);
+			if (p2_buf) {
+				if (p2_on)
+					rewritten =
+						htg_sensor_p2_process_event_locked(
+							&ev, &p2_on);
+			} else {
+				if (sweep_on)
+					rewritten =
+						htg_sensor_sweep_rewrite(&ev);
+				if (!rewritten && test_on)
+					rewritten =
+						htg_sensor_test_rewrite(&ev);
+			}
 			if (rewritten) {
 				if (copy_to_user(buf + off, &ev, sizeof(ev)))
 					st->rewrite_faults++;
@@ -710,6 +1257,8 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 	}
 	if (evtest_on)
 		htg_sensor_evtest_tick_locked(ktime_get_boottime_ns());
+	if (p2_buf && p2_on)
+		htg_sensor_p2_tick_locked();
 	mutex_unlock(&htg_sensor_lock);
 }
 
@@ -924,4 +1473,234 @@ void htg_sensor_op_evtest(struct htfg_op *kop)
 		kop->out = (u32)-EFAULT;
 		return;
 	}
+}
+
+void htg_sensor_p2_op_ctrl(struct htfg_op *kop)
+{
+	struct htfg_sensor_p2_ctrl cfg;
+	u32 cmd;
+
+	kop->out = 0;
+	kop->count = 0;
+
+	if (!kop->buf || kop->len < sizeof(cfg)) {
+		kop->out = (u32)-EINVAL;
+		return;
+	}
+	if (copy_from_user(&cfg, (void __user *)kop->buf, sizeof(cfg))) {
+		kop->out = (u32)-EFAULT;
+		return;
+	}
+	cmd = cfg.cmd;
+	if (cfg.size != HTFG_SENSOR_P2_CTRL_SIZE ||
+	    (cmd != HTFG_SENSOR_P2_CMD_START &&
+	     cmd != HTFG_SENSOR_P2_CMD_STOP &&
+	     cmd != HTFG_SENSOR_P2_CMD_RESET) ||
+	    (cfg.flags & ~HTFG_SENSOR_P2_F_EVENTS)) {
+		kop->out = (u32)-EINVAL;
+		return;
+	}
+
+	htg_sensor_resolve();
+
+	mutex_lock(&htg_sensor_lock);
+	switch (cmd) {
+	case HTFG_SENSOR_P2_CMD_START:
+		if (htg_sensor_p2_state != HTFG_SENSOR_P2_ST_IDLE) {
+			kop->out = (u32)-EINVAL;
+			htg_sensor_p2_st.last_err = -EINVAL;
+		} else if (htg_sensor_p2_ring == 0) {
+			kop->out = (u32)-EAGAIN;
+			htg_sensor_p2_st.last_err = -EAGAIN;
+		} else {
+			htg_sensor_p2_clear_counters_locked();
+			htg_sensor_p2_flags = cfg.flags &
+					      HTFG_SENSOR_P2_F_EVENTS;
+			htg_sensor_p2_anchor_ns =
+				ktime_get_boottime_ns();
+			htg_sensor_p2_base_vns =
+				htg_sensor_p2_slots[0].start_vns;
+			memset(htg_sensor_p2_last_inj_ts, 0,
+			       sizeof(htg_sensor_p2_last_inj_ts));
+			memset(htg_sensor_p2_inj_ring, 0,
+			       sizeof(htg_sensor_p2_inj_ring));
+			htg_sensor_p2_inj_idx = 0;
+			htg_sensor_p2_manager = NULL;
+			htg_sensor_p2_state = HTFG_SENSOR_P2_ST_PLAYING;
+			htg_sensor_p2_st.started_chunks = 1;
+			htg_sensor_p2_st.chunk_id =
+				htg_sensor_p2_slots[0].chunk_id;
+			htg_sensor_p2_st.anchor_real_ns =
+				htg_sensor_p2_anchor_ns;
+		}
+		break;
+	case HTFG_SENSOR_P2_CMD_STOP:
+		htg_sensor_p2_stop_locked();
+		htg_sensor_p2_st.last_err = 0;
+		break;
+	case HTFG_SENSOR_P2_CMD_RESET:
+		htg_sensor_p2_stop_locked();
+		memset(&htg_sensor_p2_st, 0, sizeof(htg_sensor_p2_st));
+		htg_sensor_p2_clear_counters_locked();
+		break;
+	}
+	cfg.state = htg_sensor_p2_state;
+	cfg.last_err = htg_sensor_p2_st.last_err;
+	cfg.ring_count = htg_sensor_p2_ring;
+	cfg.reserved[0] = 0;
+	cfg.reserved[1] = 0;
+	mutex_unlock(&htg_sensor_lock);
+
+	if (copy_to_user((void __user *)kop->buf, &cfg, sizeof(cfg))) {
+		kop->out = (u32)-EFAULT;
+		return;
+	}
+}
+
+void htg_sensor_p2_op_feed(struct htfg_op *kop)
+{
+	struct htg_p2_slot *meta;
+	u8 *data;
+	u32 len;
+	int rc;
+
+	kop->out = 0;
+	kop->count = 0;
+
+	len = kop->len;
+	if (!kop->buf || len < 64 || len > HTFG_SENSOR_P2_MAX_CHUNK) {
+		mutex_lock(&htg_sensor_lock);
+		htg_sensor_p2_st.feed_fail++;
+		htg_sensor_p2_st.last_err = -EINVAL;
+		mutex_unlock(&htg_sensor_lock);
+		kop->out = (u32)-EINVAL;
+		return;
+	}
+
+	data = vmalloc(len);
+	if (!data) {
+		kop->out = (u32)-ENOMEM;
+		return;
+	}
+	if (copy_from_user(data, (void __user *)kop->buf, len)) {
+		vfree(data);
+		kop->out = (u32)-EFAULT;
+		return;
+	}
+
+	meta = kzalloc(sizeof(*meta), GFP_KERNEL);
+	if (!meta) {
+		vfree(data);
+		kop->out = (u32)-ENOMEM;
+		return;
+	}
+	rc = htg_sensor_p2_parse(data, len, meta);
+	if (rc) {
+		kfree(meta);
+		vfree(data);
+		mutex_lock(&htg_sensor_lock);
+		htg_sensor_p2_st.feed_fail++;
+		htg_sensor_p2_st.last_err = rc;
+		mutex_unlock(&htg_sensor_lock);
+		kop->out = (u32)rc;
+		return;
+	}
+
+	htg_sensor_resolve();
+
+	rc = 0;
+	mutex_lock(&htg_sensor_lock);
+	if (htg_sensor_p2_state != HTFG_SENSOR_P2_ST_IDLE &&
+	    htg_sensor_p2_state != HTFG_SENSOR_P2_ST_PLAYING)
+		rc = -EINVAL;
+	else if (htg_sensor_p2_ring >= HTFG_SENSOR_P2_SLOTS)
+		rc = -EAGAIN;
+	else if (htg_sensor_p2_feed_cont &&
+		 (meta->start_vns != htg_sensor_p2_next_vns ||
+		  meta->chunk_id != htg_sensor_p2_next_chunk_id))
+		rc = -EINVAL;
+	if (rc) {
+		htg_sensor_p2_st.feed_fail++;
+		htg_sensor_p2_st.last_err = rc;
+		mutex_unlock(&htg_sensor_lock);
+		kfree(meta);
+		vfree(data);
+		kop->out = (u32)rc;
+		return;
+	}
+	{
+		struct htg_p2_slot *slot =
+			&htg_sensor_p2_slots[htg_sensor_p2_ring];
+
+		memcpy(slot, meta, sizeof(*meta));
+		slot->buf = data;
+		htg_sensor_p2_ring++;
+		htg_sensor_p2_feed_cont = true;
+		htg_sensor_p2_next_vns = meta->start_vns + meta->duration_ns;
+		htg_sensor_p2_next_chunk_id = meta->chunk_id + 1;
+		htg_sensor_p2_st.fed_chunks++;
+		htg_sensor_p2_st.last_feed_ts_ns = ktime_get_boottime_ns();
+		htg_sensor_p2_st.last_err = 0;
+		kop->count = htg_sensor_p2_ring;
+	}
+	mutex_unlock(&htg_sensor_lock);
+	kfree(meta);
+}
+
+void htg_sensor_p2_op_status(struct htfg_op *kop)
+{
+	struct htfg_sensor_p2_status snap;
+	u32 bits;
+
+	kop->out = 0;
+	kop->count = 0;
+
+	if (!kop->buf || kop->len < HTFG_SENSOR_P2_STATUS_SIZE) {
+		kop->out = (u32)-EINVAL;
+		return;
+	}
+
+	htg_sensor_resolve();
+
+	mutex_lock(&htg_sensor_lock);
+	memset(&snap, 0, sizeof(snap));
+	snap.size = HTFG_SENSOR_P2_STATUS_SIZE;
+	snap.version = 1;
+	snap.state = htg_sensor_p2_state;
+	snap.ring_count = htg_sensor_p2_ring;
+	snap.flags = htg_sensor_p2_flags;
+	bits = 0;
+	if (READ_ONCE(htg_sensor_hfcore))
+		bits |= 1u << 0;
+	if (READ_ONCE(htg_sensor_hf_io_report))
+		bits |= 1u << 1;
+	if (READ_ONCE(htg_sensor_hf_find_client))
+		bits |= 1u << 2;
+	if (READ_ONCE(htg_sensor_hf_find_manager))
+		bits |= 1u << 3;
+	snap.sym_bits = bits;
+	snap.last_err = htg_sensor_p2_st.last_err;
+	snap.chunk_id = htg_sensor_p2_state == HTFG_SENSOR_P2_ST_PLAYING
+			? htg_sensor_p2_st.chunk_id : ~0ULL;
+	snap.anchor_real_ns = htg_sensor_p2_st.anchor_real_ns;
+	snap.virtual_now_ns = htg_sensor_p2_st.virtual_now_ns;
+	snap.last_real_ts_ns = htg_sensor_p2_st.last_real_ts_ns;
+	snap.fed_chunks = htg_sensor_p2_st.fed_chunks;
+	snap.started_chunks = htg_sensor_p2_st.started_chunks;
+	snap.completed_chunks = htg_sensor_p2_st.completed_chunks;
+	snap.rewritten_events = htg_sensor_p2_st.rewritten_events;
+	snap.injected_events = htg_sensor_p2_st.injected_events;
+	snap.suppressed_events = htg_sensor_p2_st.suppressed_events;
+	snap.inject_fail = htg_sensor_p2_st.inject_fail;
+	snap.feed_fail = htg_sensor_p2_st.feed_fail;
+	snap.underrun = htg_sensor_p2_st.underrun;
+	snap.skipped_stale = htg_sensor_p2_st.skipped_stale;
+	snap.last_feed_ts_ns = htg_sensor_p2_st.last_feed_ts_ns;
+	mutex_unlock(&htg_sensor_lock);
+
+	if (copy_to_user((void __user *)kop->buf, &snap, sizeof(snap))) {
+		kop->out = (u32)-EFAULT;
+		return;
+	}
+	kop->count = HTFG_SENSOR_P2_STATUS_SIZE;
 }

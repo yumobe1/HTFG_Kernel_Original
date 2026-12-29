@@ -724,6 +724,93 @@ struct htfg_sensor_status {
 	struct htfg_sensor_type_stat types[HTFG_SENSOR_MAX_TYPES]; /* 128.. */
 };
 
+/*
+ * Phase 2C：M2 连续时间线 chunk 播放（M3，见 sensor-phase2-step3-m3-kernel.md）。
+ *
+ * SENSOR_P2_CTRL（op 24）：buf=struct htfg_sensor_p2_ctrl，len>=32；
+ *   cmd = START / STOP / RESET；START 要求 state==IDLE 且已 FEED 至少 1 块。
+ * SENSOR_P2_FEED（op 25）：buf=完整 chunk 字节（HTGC 头+payload），len=总长
+ *   （64..1MiB）；校验 magic/version/长度/CRC/块表/时间戳/连续性后入 4 槽环。
+ * SENSOR_P2_STATUS（op 26）：buf=struct htfg_sensor_p2_status，len>=160。
+ *
+ * chunk 线格式（little-endian，布局与 M2 SensorChunk.java 一致）：
+ *   64B header 见 struct htfg_sensor_p2_chunk_hdr 字段（payload_crc32 =
+ *   CRC32 IEEE：crc32_le(~0u, payload, payload_length) ^ ~0u）；
+ *   payload = 若干 block：16B block 头 {s32 type, s32 record_count,
+ *   s32 record_size, s32 reserved}；连续块 type=android/hf 类型
+ *   （1/2/3/4/9/10/11/14/15/16/20/35，record_size=40，记录 =
+ *   {s64 rel_ns, s32 accuracy, s32 value_count, s32 word[6]}）；
+ *   事件块 type=-1（0xFFFFFFFF，record_size=100，记录 =
+ *   {s64 rel_ns, s32 android_type, s32 hf_type, s32 reporting_mode,
+ *   s32 wakeup, s32 accuracy, s32 api, s32 value_count, s32 word[16]}）。
+ *   数值一律为 vendor fixed-point word（内核不做浮点）。
+ *
+ * 播放：START 以 ktime_get_boottime_ns() 为真实锚点，虚拟时间 =
+ *   base_virtual_ns + (真实事件 timestamp - anchor_real_ns)；连续块按
+ *   每类型单调游标取样本改写 word[0..value_count-1]；F_EVENTS 开启时
+ *   在播放期按虚拟时间经 vendor report 路径注入事件，并把真实事件型
+ *   DATA 事件改写为未知 action(0xFF) 抑制。无下一块/STOP/异常 → 透传真实。
+ */
+#define HTFG_OP_SENSOR_P2_CTRL		24
+#define HTFG_OP_SENSOR_P2_FEED		25
+#define HTFG_OP_SENSOR_P2_STATUS	26
+
+#define HTFG_SENSOR_P2_CTRL_SIZE	32
+#define HTFG_SENSOR_P2_STATUS_SIZE	160
+#define HTFG_SENSOR_P2_MAX_CHUNK	(1024u * 1024u)
+#define HTFG_SENSOR_P2_SLOTS		4
+#define HTFG_SENSOR_P2_MAX_BLOCKS	64
+#define HTFG_SENSOR_P2_INJ_RING		128
+
+#define HTFG_SENSOR_P2_CMD_START	1
+#define HTFG_SENSOR_P2_CMD_STOP		2
+#define HTFG_SENSOR_P2_CMD_RESET	3
+
+#define HTFG_SENSOR_P2_F_EVENTS		(1u << 0)
+
+#define HTFG_SENSOR_P2_ST_IDLE		0
+#define HTFG_SENSOR_P2_ST_PLAYING	1
+#define HTFG_SENSOR_P2_ST_FALLBACK	2
+
+#define HTFG_SENSOR_P2_SUPPRESS_ACTION	0xFF
+
+struct htfg_sensor_p2_ctrl {
+	uint32_t size;		/* 0  入：HTFG_SENSOR_P2_CTRL_SIZE */
+	uint32_t cmd;		/* 4  入：CMD_* */
+	uint32_t flags;		/* 8  入：F_*（仅 START） */
+	uint32_t state;		/* 12 出：执行后状态 */
+	int32_t  last_err;	/* 16 出：0 或负 errno */
+	uint32_t ring_count;	/* 20 出：当前缓冲块数 */
+	uint32_t reserved[2];	/* 24..31 填 0 */
+};
+
+struct htfg_sensor_p2_status {
+	uint32_t size;			/* 0  = 160 */
+	uint32_t version;		/* 4  = 1 */
+	uint32_t state;			/* 8  ST_* */
+	uint32_t ring_count;		/* 12 已缓冲块数 */
+	uint32_t flags;			/* 16 生效中的 flags */
+	int32_t  last_err;		/* 20 */
+	uint32_t sym_bits;		/* 24 bit0 hfcore/1 io_report/2 find_client/3 find_manager */
+	uint32_t reserved0;		/* 28 */
+	uint64_t chunk_id;		/* 32 当前块 chunk_id */
+	uint64_t anchor_real_ns;	/* 40 */
+	uint64_t virtual_now_ns;	/* 48 最近虚拟时间(相对 chunk0 起点) */
+	uint64_t last_real_ts_ns;	/* 56 */
+	uint64_t fed_chunks;		/* 64 */
+	uint64_t started_chunks;	/* 72 */
+	uint64_t completed_chunks;	/* 80 */
+	uint64_t rewritten_events;	/* 88 */
+	uint64_t injected_events;	/* 96 */
+	uint64_t suppressed_events;	/* 104 */
+	uint64_t inject_fail;		/* 112 */
+	uint64_t feed_fail;		/* 120 */
+	uint64_t underrun;		/* 128 */
+	uint64_t skipped_stale;		/* 136 */
+	uint64_t last_feed_ts_ns;	/* 144 */
+	uint64_t reserved1;		/* 152 */
+};
+
 #ifdef __KERNEL__
 struct snd_pcm_substream;
 struct vb2_buffer;

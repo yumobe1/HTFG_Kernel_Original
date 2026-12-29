@@ -15,5 +15,8 @@ struct htfg_op;
 void htg_sensor_op_ctrl(struct htfg_op *kop);
 void htg_sensor_op_status(struct htfg_op *kop);
 void htg_sensor_op_evtest(struct htfg_op *kop);
+void htg_sensor_p2_op_ctrl(struct htfg_op *kop);
+void htg_sensor_p2_op_feed(struct htfg_op *kop);
+void htg_sensor_p2_op_status(struct htfg_op *kop);
 
 #endif /* _HTG_SENSOR_H */
