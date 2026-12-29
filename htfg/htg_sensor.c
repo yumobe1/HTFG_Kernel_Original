@@ -200,6 +200,8 @@ static u32 htg_sensor_p2_inj_idx;
 static void *htg_sensor_p2_manager;
 static struct htfg_sensor_p2_status htg_sensor_p2_st;
 
+static void htg_sensor_p2_fire_events_locked(s64 v, u64 now);
+
 static DEFINE_MUTEX(htg_sensor_lock);
 static bool htg_sensor_diag_on;
 static bool htg_sensor_test_on;
@@ -1037,6 +1039,17 @@ static bool htg_sensor_p2_process_event_locked(struct htg_sensor_event *ev,
 		return false;
 	}
 	v = htg_sensor_p2_base_vns + (s64)(ts - htg_sensor_p2_anchor_ns);
+	if (htg_sensor_p2_flags & HTFG_SENSOR_P2_F_EVENTS) {
+		/*
+		 * Fire due events before select_slot: this event may push v
+		 * past the final chunk end (underrun), and events scheduled
+		 * just before that boundary must not be dropped.
+		 */
+		s64 vmax = htg_sensor_p2_base_vns +
+			(s64)(htg_sensor_p2_st.last_real_ts_ns -
+			      htg_sensor_p2_anchor_ns);
+		htg_sensor_p2_fire_events_locked(vmax, ktime_get_boottime_ns());
+	}
 	if (htg_sensor_p2_select_slot_locked(v, &s) < 0) {
 		*p2_on = false;
 		return false;
@@ -1109,13 +1122,80 @@ static int htg_sensor_p2_call_inject_locked(struct htg_sensor_event *ev)
 	return -ENODEV;
 }
 
+static void htg_sensor_p2_fire_events_locked(s64 v, u64 now)
+{
+	struct htg_p2_slot *s;
+	struct htg_p2_block *eb;
+	u32 i, si;
+
+	/*
+	 * Fire due events across all retained slots: an event scheduled near a
+	 * chunk end must still fire even if v jumped past the boundary into
+	 * the next slot (or to underrun) between two reads.
+	 */
+	for (si = 0; si < htg_sensor_p2_ring; si++) {
+		s = &htg_sensor_p2_slots[si];
+		if (s->start_vns > v)
+			continue;
+		eb = NULL;
+		for (i = 0; i < s->block_count; i++) {
+			if (s->blocks[i].type == HTG_P2_EVENT_BLOCK_TYPE) {
+				eb = &s->blocks[i];
+				break;
+			}
+		}
+		if (!eb)
+			continue;
+		while (eb->ev_cur < eb->count) {
+			const struct htg_p2_event_rec *r =
+				(const struct htg_p2_event_rec *)
+				(s->buf + eb->data_off +
+				 (size_t)eb->ev_cur * eb->rec_size);
+			struct htg_sensor_event ev;
+			u64 ts;
+			int ret;
+
+			if (s->start_vns + r->rel_ns > v)
+				break;
+			ts = now;
+			if (ts <= htg_sensor_p2_last_inj_ts[r->hf_type])
+				ts = htg_sensor_p2_last_inj_ts[r->hf_type] + 1;
+			memset(&ev, 0, sizeof(ev));
+			ev.timestamp = (s64)ts;
+			ev.sensor_type = (u8)r->hf_type;
+			ev.accuracy = (u8)r->accuracy;
+			ev.action = 0;
+			memcpy(ev.word, r->word, sizeof(ev.word));
+			ret = htg_sensor_p2_call_inject_locked(&ev);
+			if (ret == 0) {
+				htg_sensor_p2_last_inj_ts[r->hf_type] = ts;
+				htg_sensor_p2_inj_ring[htg_sensor_p2_inj_idx].ts =
+					ts;
+				htg_sensor_p2_inj_ring[htg_sensor_p2_inj_idx].type =
+					(u8)r->hf_type;
+				htg_sensor_p2_inj_ring[htg_sensor_p2_inj_idx].valid =
+					1;
+				htg_sensor_p2_inj_idx =
+					(htg_sensor_p2_inj_idx + 1) %
+					HTFG_SENSOR_P2_INJ_RING;
+				htg_sensor_p2_st.injected_events++;
+				eb->ev_cur++;
+			} else if (ret == -EAGAIN) {
+				htg_sensor_p2_st.inject_fail++;
+				break;
+			} else {
+				htg_sensor_p2_st.inject_fail++;
+				eb->ev_cur++;
+			}
+		}
+	}
+}
+
 static void htg_sensor_p2_tick_locked(void)
 {
 	u64 now;
 	s64 v;
 	struct htg_p2_slot *s;
-	struct htg_p2_block *eb = NULL;
-	u32 i;
 
 	if (htg_sensor_p2_state != HTFG_SENSOR_P2_ST_PLAYING)
 		return;
@@ -1128,56 +1208,8 @@ static void htg_sensor_p2_tick_locked(void)
 	    (s64)(htg_sensor_p2_st.last_real_ts_ns -
 		  htg_sensor_p2_anchor_ns);
 	htg_sensor_p2_st.virtual_now_ns = (u64)(v - htg_sensor_p2_base_vns);
-	if (htg_sensor_p2_select_slot_locked(v, &s) < 0)
-		return;
-	for (i = 0; i < s->block_count; i++) {
-		if (s->blocks[i].type == HTG_P2_EVENT_BLOCK_TYPE) {
-			eb = &s->blocks[i];
-			break;
-		}
-	}
-	if (!eb)
-		return;
-	while (eb->ev_cur < eb->count) {
-		const struct htg_p2_event_rec *r =
-			(const struct htg_p2_event_rec *)
-			(s->buf + eb->data_off +
-			 (size_t)eb->ev_cur * eb->rec_size);
-		struct htg_sensor_event ev;
-		u64 ts;
-		int ret;
-
-		if (s->start_vns + r->rel_ns > v)
-			break;
-		ts = now;
-		if (ts <= htg_sensor_p2_last_inj_ts[r->hf_type])
-			ts = htg_sensor_p2_last_inj_ts[r->hf_type] + 1;
-		memset(&ev, 0, sizeof(ev));
-		ev.timestamp = (s64)ts;
-		ev.sensor_type = (u8)r->hf_type;
-		ev.accuracy = (u8)r->accuracy;
-		ev.action = 0;
-		memcpy(ev.word, r->word, sizeof(ev.word));
-		ret = htg_sensor_p2_call_inject_locked(&ev);
-		if (ret == 0) {
-			htg_sensor_p2_last_inj_ts[r->hf_type] = ts;
-			htg_sensor_p2_inj_ring[htg_sensor_p2_inj_idx].ts = ts;
-			htg_sensor_p2_inj_ring[htg_sensor_p2_inj_idx].type =
-				(u8)r->hf_type;
-			htg_sensor_p2_inj_ring[htg_sensor_p2_inj_idx].valid = 1;
-			htg_sensor_p2_inj_idx =
-				(htg_sensor_p2_inj_idx + 1) %
-				HTFG_SENSOR_P2_INJ_RING;
-			htg_sensor_p2_st.injected_events++;
-			eb->ev_cur++;
-		} else if (ret == -EAGAIN) {
-			htg_sensor_p2_st.inject_fail++;
-			break;
-		} else {
-			htg_sensor_p2_st.inject_fail++;
-			eb->ev_cur++;
-		}
-	}
+	htg_sensor_p2_fire_events_locked(v, now);
+	(void)htg_sensor_p2_select_slot_locked(v, &s);
 }
 
 /*
