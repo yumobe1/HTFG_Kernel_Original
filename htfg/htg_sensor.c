@@ -144,6 +144,16 @@ static_assert(sizeof(struct htg_p2_event_rec) == 100,
 #define HTG_SENSOR_P2_CONT_NUM	12
 #define HTG_P2_EVENT_BLOCK_TYPE	((s32)0xFFFFFFFF)
 
+/*
+ * Finished-slot retention grace.  HAL may return events of different sensor
+ * types out of timestamp order within one read (each type FIFO is monotonic,
+ * the cross-type merge is not), so a lagging type's event can still belong
+ * to the previous chunk after another type moved past the boundary.  Events
+ * are mapped to the slot that contains their own virtual timestamp; the
+ * oldest slot is only popped once v is GRACE past its end.
+ */
+#define HTG_P2_SLOT_POP_GRACE_NS	(500LL * 1000000LL)
+
 static const u8 htg_sensor_p2_cont_types[HTG_SENSOR_P2_CONT_NUM] = {
 	1, 2, 3, 4, 9, 10, 11, 14, 15, 16, 20, 35
 };
@@ -921,13 +931,17 @@ static int htg_sensor_p2_parse(const u8 *buf, u32 len, struct htg_p2_slot *meta)
 	return 0;
 }
 
-static int htg_sensor_p2_advance_locked(s64 v)
+static int htg_sensor_p2_select_slot_locked(s64 v,
+					    struct htg_p2_slot **out)
 {
+	u32 i;
+
 	while (htg_sensor_p2_ring > 0) {
 		struct htg_p2_slot *s = &htg_sensor_p2_slots[0];
 
-		if (v < s->start_vns + s->duration_ns)
-			return 0;
+		if (v < s->start_vns + s->duration_ns +
+			    HTG_P2_SLOT_POP_GRACE_NS)
+			break;
 		htg_sensor_p2_st.completed_chunks++;
 		vfree(s->buf);
 		htg_sensor_p2_ring--;
@@ -942,6 +956,15 @@ static int htg_sensor_p2_advance_locked(s64 v)
 		}
 		memset(&htg_sensor_p2_slots[htg_sensor_p2_ring], 0,
 		       sizeof(htg_sensor_p2_slots[0]));
+	}
+	for (i = 0; i < htg_sensor_p2_ring; i++) {
+		struct htg_p2_slot *s = &htg_sensor_p2_slots[i];
+
+		if (v < s->start_vns + s->duration_ns) {
+			*out = s;
+			htg_sensor_p2_st.chunk_id = s->chunk_id;
+			return 0;
+		}
 	}
 	htg_sensor_p2_st.underrun++;
 	htg_sensor_p2_st.chunk_id = ~0ULL;
@@ -1014,11 +1037,10 @@ static bool htg_sensor_p2_process_event_locked(struct htg_sensor_event *ev,
 		return false;
 	}
 	v = htg_sensor_p2_base_vns + (s64)(ts - htg_sensor_p2_anchor_ns);
-	if (htg_sensor_p2_advance_locked(v) < 0) {
+	if (htg_sensor_p2_select_slot_locked(v, &s) < 0) {
 		*p2_on = false;
 		return false;
 	}
-	s = &htg_sensor_p2_slots[0];
 	htg_sensor_p2_st.virtual_now_ns = (u64)(v - htg_sensor_p2_base_vns);
 	b = htg_sensor_p2_find_block(s, ev->sensor_type);
 	if (!b || b->count == 0)
@@ -1026,6 +1048,15 @@ static bool htg_sensor_p2_process_event_locked(struct htg_sensor_event *ev,
 	rel = v - s->start_vns;
 	if (rel < 0)
 		rel = 0;
+	while (b->cur > 0) {
+		const struct htg_p2_cont_rec *cur =
+			(const struct htg_p2_cont_rec *)(s->buf + b->data_off +
+				(size_t)b->cur * b->rec_size);
+
+		if (cur->rel_ns <= rel)
+			break;
+		b->cur--;
+	}
 	while (b->cur + 1 < b->count) {
 		const struct htg_p2_cont_rec *next =
 			(const struct htg_p2_cont_rec *)(s->buf + b->data_off +
@@ -1097,9 +1128,8 @@ static void htg_sensor_p2_tick_locked(void)
 	    (s64)(htg_sensor_p2_st.last_real_ts_ns -
 		  htg_sensor_p2_anchor_ns);
 	htg_sensor_p2_st.virtual_now_ns = (u64)(v - htg_sensor_p2_base_vns);
-	if (htg_sensor_p2_advance_locked(v) < 0)
+	if (htg_sensor_p2_select_slot_locked(v, &s) < 0)
 		return;
-	s = &htg_sensor_p2_slots[0];
 	for (i = 0; i < s->block_count; i++) {
 		if (s->blocks[i].type == HTG_P2_EVENT_BLOCK_TYPE) {
 			eb = &s->blocks[i];

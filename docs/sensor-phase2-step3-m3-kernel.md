@@ -185,12 +185,20 @@ M2 必须在上传前按 Phase 1.5 名义比例把 App 浮点值编码成 vendor
 3. 计算虚拟时间：`ts = ev.timestamp`；`ts >= anchor_real_ns` 时
    `v = base_virtual_ns + (ts - anchor_real_ns)`；否则为陈旧真实事件（连续类透传
    `skipped_stale++`，事件型照常抑制）。
-4. **块推进**：`v >= cur.start + cur.duration` 时循环弹出当前块、释放缓冲、
-   `completed_chunks++`、取下一块 `started_chunks++`；无下一块 → `underrun++`、
-   释放全部、`state=FALLBACK`，本缓冲剩余事件按真实透传（`p2_on=false`）。
+4. **块推进与槽位选择**（2026-12-30 真机冒烟修正）：HAL 一次 read 内不同传感器
+   类型的事件时间戳不保证全局有序（各类型 FIFO 内单调，跨类型可相差约一个采样
+   周期）。因此不能仅按"当前事件时间"弹出队首块：
+   - 先按 `v >= slot.start + slot.duration + 500ms` 循环弹出并 `vfree` 旧槽位
+     （`completed_chunks++`、取下一块 `started_chunks++`）；
+   - 再按事件自身 `v` 在环内找包含它的槽位（`slot.start <= v < slot.start+slot.duration`；
+     v 早于最旧槽位起点时归最旧槽位、rel 钳 0）——滞后的其他类型事件仍映射到
+     上一块，超前事件映射到下一块，各槽位/块游标相互独立；
+   - 环内没有任何槽位包含 v（v 超过最后一块末尾）→ `underrun++`、
+     `state=FALLBACK`、`feed_cont=false`，本缓冲剩余事件按真实透传（`p2_on=false`）。
 5. **连续 12 类 DATA（action==0）**：
-   - 在当前块找 `type == ev.sensor_type` 的连续块；无则透传；
-   - 游标推进到最后一条 `rel_ns <= v - cur.start` 的记录（v 早于首条时取第 0 条）；
+   - 在所选槽位找 `type == ev.sensor_type` 的连续块；无则透传；
+   - 游标推进到最后一条 `rel_ns <= v - slot.start` 的记录（v 早于首条时取第 0 条；
+     若本条 `rel_ns` 小于当前游标记录，允许游标回退重搜，容忍同类型偶发乱序）；
    - 仅写 `word[0 .. value_count-1]`（≤6）；其余 word 保持真实值（未用 word 不动）；
      `accuracy`、时间戳、类型、action 保持真实；
    - `copy_to_user` 回写，`rewritten_events++`。
@@ -233,7 +241,9 @@ M2 必须在上传前按 Phase 1.5 名义比例把 App 浮点值编码成 vendor
 - **M3.1**：op 24/25/26 + FEED 校验/环 + START/STOP/RESET + 连续 12 类改写 +
   耗尽/停止透传（`F_EVENTS` 暂不注入/抑制，事件型保持真实）。
   （2026-12-30：内核 `htfg.h`/`htg_sensor.c`/`htfg.c` + M2 `SensorWordCodec`/
-  `SensorChunk` word 化已实现，待编译与真机验证）
+  `SensorChunk` word 化已实现；首次真机冒烟 492 样本中 2 条跨 chunk 边界值不匹配
+  ——根因=跨类型事件时间戳乱序导致块被过早弹出，已用 §4.2.4 槽位选择+500ms 弹出
+  宽限+游标回退修复，待复测）
 - **M3.2**：事件注入（vendor report 路径）+ 事件型真实抑制 + 豁免环 +
   注入时间戳单调。（代码已随 M3.1 写入，由 CTRL `F_EVENTS` 位门控，待 V5/V6 验证）
 - **M3.3**：停止/耗尽时的轻量保底桥接（固定点整数：向量线性收敛到最新真实值，
