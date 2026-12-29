@@ -1,7 +1,7 @@
 # Sensor Phase 2 Step 3：M3 内核 Phase 2 详细设计（ABI / 播放 / 改写 / 事件 / 保底）
 
 日期：2026-12-30
-状态：M3.1/M3.2 已实现并真机验证通过（2026-12-30）；M3.3/M3.4 待实施
+状态：M3.1/M3.2 已实现并真机验证通过（2026-12-30）；M3.3 已实现待真机验证；M3.4 待实施
 
 ## 1. 范围与不变量
 
@@ -46,7 +46,7 @@ M3 = 内核侧线性播放 M2 生成的连续时间线 chunk，使目标 App 通
 #define HTFG_SENSOR_P2_ST_IDLE      0  /* 未播放：钩子直接透传 */
 #define HTFG_SENSOR_P2_ST_PLAYING   1  /* 播放中：改写连续类 + 事件注入/抑制 */
 #define HTFG_SENSOR_P2_ST_FALLBACK  2  /* 异常/耗尽：已停止改写，透传真实 */
-       /* 3 预留给 M3.3 轻量保底桥接（BRIDGING） */
+#define HTFG_SENSOR_P2_ST_BRIDGING  3  /* M3.3 轻量保底桥接中（500ms 收敛到真实） */
 ```
 
 ### 2.1 `SENSOR_P2_CTRL`（op 24，`struct htfg_sensor_p2_ctrl`，32B）
@@ -66,8 +66,9 @@ M3 = 内核侧线性播放 M2 生成的连续时间线 chunk，使目标 App 通
 - `START`：要求 `state != PLAYING` 且 `ring_count >= 1`（先 FEED 预缓冲，至少 1 块；
   建议 2–3 块），否则 `out=-EAGAIN`。成功：清计数器、`anchor_real_ns =
   ktime_get_boottime_ns()`、`state=PLAYING`，当前块=队列首块。
-- `STOP`：任意状态 → 丢弃全部缓冲、`state=IDLE`（M3.1 立即回真实；
-  M3.3 改为先出口桥接再 IDLE）。`out=0`。
+- `STOP`：PLAYING → 释放全部缓冲并进入 `BRIDGING`（出口桥接，500ms 收敛到真实）
+  → `IDLE`；BRIDGING 中再 STOP 无操作；FALLBACK/IDLE → 直接 `stop_locked` →
+  `IDLE`（M3.1 的立即回真实路径保留给"尚无虚拟输出"和 RESET）。`out=0`。
 - `RESET`：同 STOP 并清全部统计与注入环。`out=0`。
 - 非法 `size/cmd/flags` → `out=-EINVAL`；`copy_from_user` 失败 → `-EFAULT`。
 
@@ -232,11 +233,24 @@ M2 必须在上传前按 Phase 1.5 名义比例把 App 浮点值编码成 vendor
 
 ### 4.3 状态切换与统计
 
-- `IDLE`：什么都不做（除 diag/test/sweep/evtest）。
+- `IDLE`：什么都不做（除 diag/test/sweep/evtest 及出口陈旧事件过滤）。
 - `PLAYING`：如上。
+- `BRIDGING`（M3.3）：不再改写为 chunk 采样、不再注入事件；连续 12 类按
+  `word[k] = V[k] + (real[k] - V[k]) * elapsed / 500ms`（固定点 s64 整数、四舍五入）
+  从各类型最后一帧虚拟输出 V 线性收敛到当前真实值；`elapsed` 从桥接起点
+  （STOP 时 `ktime_get_boottime_ns()`；耗尽时为虚拟终点真实时间
+  `anchor + (next_vns - base_vns)`）起算，`elapsed >= 500ms` 的事件原样透传并结束
+  桥接。毫秒级长间隔直接跳过桥接（等于透传）。F_EVENTS 生效时事件型真实 DATA
+  事件在桥接期间继续抑制（`action=0xFF`）；无任何虚拟输出的类型直接透传真实。
 - `FALLBACK`：同 IDLE（透传），`state` 保留给 STATUS 查询；仅 STOP/RESET 可清除。
+- 出口陈旧缓存过滤：桥接结束（`end = bridge_start + 500ms`）后若 F_EVENTS 生效，
+  记 `filter_ns = end`；IDLE/FALLBACK 下 `action==0` 且 `ts < filter_ns` 的事件型
+  DATA 事件继续抑制丢弃（HAL 在播放期缓存的旧事件），直到出现一条
+  `ts >= filter_ns` 的事件型 DATA 事件（放行并清 filter）；2s 无此类事件由 tick
+  自动过期。`RESET`/新 `START` 清 filter。
 - 并发：FEED 拷贝/校验在锁外 vmalloc 临时缓冲，入环持锁；读钩子全程持锁；
-  释放槽位缓冲用 `vfree`（进程上下文，允许）。
+  释放槽位缓冲用 `vfree`（进程上下文，允许）。桥接开始即 `vfree` 全部槽位
+  （桥接只需每类型最后一帧输出快照），`completed_chunks += ring`。
 
 ### 4.4 实现顺序（风险递进）
 
@@ -260,6 +274,12 @@ M2 必须在上传前按 Phase 1.5 名义比例把 App 浮点值编码成 vendor
 - **M3.3**：停止/耗尽时的轻量保底桥接（固定点整数：向量线性收敛到最新真实值，
   限每 read 计算量；无法安全桥接直接透传；状态 3 BRIDGING）；STOP 先出口桥接；
   出口丢弃陈旧缓存事件。
+  （2026-12-30：内核 `htfg.h` 增 `ST_BRIDGING=3`，`htg_sensor.c` 实现
+  `last_out[type][6]` 每类型最后一帧虚拟输出快照 + 500ms s64 定点线性收敛 +
+  STOP/耗尽统一桥接入口 + 出口陈旧事件过滤（filter_ns，事件型事件触发清除或
+  2s tick 过期）+ 桥接开始即释放槽位缓冲；`SensorKernelChannel` 增
+  `ST_BRIDGING`；新增 `SensorKernelBridgeSmokeTest`（A 耗尽桥接 / B 播放中 STOP
+  出口桥接 / C 重复 START/RESET/STOP 循环）待真机验证。）
 - **M3.4**：M2 侧补齐（上传 JNI + 控制器预缓冲/续喂/重试 + 正式 assets 目录切换
   `SensorLibrary.DEFAULT_ASSET_DIR = "htfg_data/sensor_data"`）+ 真机验证矩阵全跑。
 

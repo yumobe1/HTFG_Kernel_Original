@@ -749,7 +749,8 @@ struct htfg_sensor_status {
  *   base_virtual_ns + (真实事件 timestamp - anchor_real_ns)；连续块按
  *   每类型单调游标取样本改写 word[0..value_count-1]；F_EVENTS 开启时
  *   在播放期按虚拟时间经 vendor report 路径注入事件，并把真实事件型
- *   DATA 事件改写为未知 action(0xFF) 抑制。无下一块/STOP/异常 → 透传真实。
+ *   DATA 事件改写为未知 action(0xFF) 抑制。无下一块/STOP/异常 → 固定点
+ *   整数轻量桥接（BRIDGING：连续类线性收敛到最新真实值）→ 透传真实。
  */
 #define HTFG_OP_SENSOR_P2_CTRL		24
 #define HTFG_OP_SENSOR_P2_FEED		25
@@ -771,6 +772,7 @@ struct htfg_sensor_status {
 #define HTFG_SENSOR_P2_ST_IDLE		0
 #define HTFG_SENSOR_P2_ST_PLAYING	1
 #define HTFG_SENSOR_P2_ST_FALLBACK	2
+#define HTFG_SENSOR_P2_ST_BRIDGING	3	/* M3.3 停止/耗尽轻量保底桥接中 */
 
 #define HTFG_SENSOR_P2_SUPPRESS_ACTION	0xFF
 

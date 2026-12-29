@@ -184,6 +184,15 @@ struct htg_p2_inj_mark {
 	u8 valid;
 };
 
+/*
+ * M3.3 light fallback bridge duration.  When playback stops (STOP) or runs
+ * out of chunks, each continuous type is linearly converged from its last
+ * virtual output word to the live real word over this interval using
+ * fixed-point integer math, after which real data passes through.  A gap
+ * longer than this skips the bridge and passes real data directly.
+ */
+#define HTG_P2_BRIDGE_NS	(500LL * 1000000LL)
+
 /* Phase 2C playback state; all protected by htg_sensor_lock. */
 static u32 htg_sensor_p2_state = HTFG_SENSOR_P2_ST_IDLE;
 static u32 htg_sensor_p2_flags;
@@ -198,6 +207,12 @@ static u64 htg_sensor_p2_last_inj_ts[HTFG_SENSOR_HF_TYPE_MAX + 1];
 static struct htg_p2_inj_mark htg_sensor_p2_inj_ring[HTFG_SENSOR_P2_INJ_RING];
 static u32 htg_sensor_p2_inj_idx;
 static void *htg_sensor_p2_manager;
+static s32 htg_sensor_p2_last_out[HTFG_SENSOR_HF_TYPE_MAX + 1][6];
+static u8 htg_sensor_p2_last_out_vc[HTFG_SENSOR_HF_TYPE_MAX + 1];
+static u8 htg_sensor_p2_last_out_valid[HTFG_SENSOR_HF_TYPE_MAX + 1];
+static u64 htg_sensor_p2_bridge_start_ns;
+static u32 htg_sensor_p2_bridge_from;
+static u64 htg_sensor_p2_filter_ns;
 static struct htfg_sensor_p2_status htg_sensor_p2_st;
 
 static void htg_sensor_p2_fire_events_locked(s64 v, u64 now);
@@ -793,6 +808,18 @@ static void htg_sensor_p2_stop_locked(void)
 	htg_sensor_p2_manager = NULL;
 }
 
+static void htg_sensor_p2_clear_bridge_locked(void)
+{
+	memset(htg_sensor_p2_last_out, 0, sizeof(htg_sensor_p2_last_out));
+	memset(htg_sensor_p2_last_out_vc, 0,
+	       sizeof(htg_sensor_p2_last_out_vc));
+	memset(htg_sensor_p2_last_out_valid, 0,
+	       sizeof(htg_sensor_p2_last_out_valid));
+	htg_sensor_p2_bridge_start_ns = 0;
+	htg_sensor_p2_bridge_from = 0;
+	WRITE_ONCE(htg_sensor_p2_filter_ns, 0);
+}
+
 static void htg_sensor_p2_clear_counters_locked(void)
 {
 	htg_sensor_p2_st.chunk_id = ~0ULL;
@@ -968,10 +995,7 @@ static int htg_sensor_p2_select_slot_locked(s64 v,
 			return 0;
 		}
 	}
-	htg_sensor_p2_st.underrun++;
 	htg_sensor_p2_st.chunk_id = ~0ULL;
-	htg_sensor_p2_state = HTFG_SENSOR_P2_ST_FALLBACK;
-	htg_sensor_p2_feed_cont = false;
 	return -ENODATA;
 }
 
@@ -999,43 +1023,167 @@ static bool htg_sensor_p2_inj_mark_find_locked(u8 type, u64 ts)
 	return false;
 }
 
+static bool htg_sensor_p2_has_last_out_locked(void)
+{
+	int i;
+
+	for (i = 0; i < HTG_SENSOR_P2_CONT_NUM; i++)
+		if (htg_sensor_p2_last_out_valid[htg_sensor_p2_cont_types[i]])
+			return true;
+	return false;
+}
+
+/*
+ * Complete an exit/exhaustion bridge.  The exit time is bridge_start + 500ms;
+ * when F_EVENTS was active, real event-type DATA events with a timestamp
+ * older than that (cached in the HAL during playback) stay suppressed in the
+ * post-exit filter until the real stream catches up.
+ */
+static void htg_sensor_p2_finish_bridge_locked(void)
+{
+	u32 from = htg_sensor_p2_bridge_from;
+	u64 end = htg_sensor_p2_bridge_start_ns + (u64)HTG_P2_BRIDGE_NS;
+
+	if (htg_sensor_p2_flags & HTFG_SENSOR_P2_F_EVENTS)
+		WRITE_ONCE(htg_sensor_p2_filter_ns, end);
+	htg_sensor_p2_bridge_start_ns = 0;
+	htg_sensor_p2_bridge_from = 0;
+	if (from == HTFG_SENSOR_P2_ST_IDLE) {
+		htg_sensor_p2_stop_locked();
+	} else {
+		htg_sensor_p2_state = HTFG_SENSOR_P2_ST_FALLBACK;
+		htg_sensor_p2_feed_cont = false;
+		htg_sensor_p2_st.chunk_id = ~0ULL;
+	}
+}
+
+/*
+ * Enter the light fallback bridge towards the real stream.  'from' is the
+ * state to enter once the bridge completes (IDLE after STOP, FALLBACK after
+ * chunk exhaustion); 'start_ns' is the real boottime at which the bridge
+ * begins (STOP time, or the virtual exhaustion time for underrun).
+ * Chunk buffers are released immediately: the bridge only needs the last
+ * virtual output per continuous type.
+ */
+static void htg_sensor_p2_begin_bridge_locked(u32 from, u64 start_ns)
+{
+	if (!htg_sensor_p2_has_last_out_locked()) {
+		/* Nothing virtual was output: go straight to the target state. */
+		if (htg_sensor_p2_flags & HTFG_SENSOR_P2_F_EVENTS)
+			WRITE_ONCE(htg_sensor_p2_filter_ns, start_ns);
+		if (from == HTFG_SENSOR_P2_ST_IDLE) {
+			htg_sensor_p2_stop_locked();
+		} else {
+			htg_sensor_p2_free_slots_locked();
+			htg_sensor_p2_feed_cont = false;
+			htg_sensor_p2_st.underrun++;
+			htg_sensor_p2_st.chunk_id = ~0ULL;
+			htg_sensor_p2_state = HTFG_SENSOR_P2_ST_FALLBACK;
+		}
+		return;
+	}
+	htg_sensor_p2_st.completed_chunks += htg_sensor_p2_ring;
+	htg_sensor_p2_free_slots_locked();
+	htg_sensor_p2_feed_cont = false;
+	htg_sensor_p2_bridge_from = from;
+	htg_sensor_p2_bridge_start_ns = start_ns;
+	htg_sensor_p2_st.chunk_id = ~0ULL;
+	if (from == HTFG_SENSOR_P2_ST_FALLBACK)
+		htg_sensor_p2_st.underrun++;
+	htg_sensor_p2_state = HTFG_SENSOR_P2_ST_BRIDGING;
+}
+
+static bool htg_sensor_p2_suppress_event_locked(struct htg_sensor_event *ev,
+						u64 ts)
+{
+	if (!(htg_sensor_p2_flags & HTFG_SENSOR_P2_F_EVENTS))
+		return false;
+	if (htg_sensor_p2_inj_mark_find_locked(ev->sensor_type, ts))
+		return false;
+	ev->action = HTFG_SENSOR_P2_SUPPRESS_ACTION;
+	htg_sensor_p2_st.suppressed_events++;
+	return true;
+}
+
+/*
+ * Bridge one continuous DATA event: word[k] = last_out + (real - last_out) *
+ * elapsed / BRIDGE_NS, integer arithmetic only (clamped to [0, BRIDGE_NS]).
+ * Events at/after the bridge end finish the bridge and pass real unchanged.
+ * A type with no recorded virtual output passes real directly.
+ */
+static bool htg_sensor_p2_bridge_cont_locked(struct htg_sensor_event *ev,
+					     u64 elapsed)
+{
+	u8 type = ev->sensor_type;
+	u32 vc, k;
+	s64 num = (s64)elapsed;
+
+	if (!htg_sensor_p2_last_out_valid[type])
+		return false;
+	vc = htg_sensor_p2_last_out_vc[type];
+	if (vc == 0)
+		return false;
+	if (vc > 6)
+		vc = 6;
+	for (k = 0; k < vc; k++) {
+		s64 src = htg_sensor_p2_last_out[type][k];
+		s64 diff = (s64)ev->word[k] - src;
+		s64 delta = diff * num;
+
+		if (delta >= 0)
+			delta = (delta + HTG_P2_BRIDGE_NS / 2) /
+				HTG_P2_BRIDGE_NS;
+		else
+			delta = (delta - HTG_P2_BRIDGE_NS / 2) /
+				HTG_P2_BRIDGE_NS;
+		ev->word[k] = (s32)(src + delta);
+	}
+	return true;
+}
+
+static bool htg_sensor_p2_filter_event_locked(struct htg_sensor_event *ev,
+					      u64 ts)
+{
+	u64 f = READ_ONCE(htg_sensor_p2_filter_ns);
+
+	if (!f || ev->action != 0)
+		return false;
+	/*
+	 * Only a fresh event-type DATA event ends the filter; continuous
+	 * events never clear it, so a lagging stale event-type record later
+	 * in the same read (cross-type disorder) is still dropped.
+	 */
+	if (!htg_sensor_p2_is_event_type(ev->sensor_type))
+		return false;
+	if (ts >= f) {
+		/* Real event stream caught up: stop filtering. */
+		WRITE_ONCE(htg_sensor_p2_filter_ns, 0);
+		return false;
+	}
+	if (htg_sensor_p2_inj_mark_find_locked(ev->sensor_type, ts))
+		return false;
+	ev->action = HTFG_SENSOR_P2_SUPPRESS_ACTION;
+	htg_sensor_p2_st.suppressed_events++;
+	return true;
+}
+
 /*
  * Process one 76-byte event while PLAYING.  Returns true when the event was
- * modified and must be written back with copy_to_user.  On underrun *p2_on
- * is cleared and the rest of the buffer is passed through unchanged.
+ * modified and must be written back with copy_to_user.  On chunk exhaustion
+ * the state moves to BRIDGING and this event is bridged instead of passed
+ * through raw.
  */
-static bool htg_sensor_p2_process_event_locked(struct htg_sensor_event *ev,
-					       bool *p2_on)
+static bool htg_sensor_p2_process_playing_locked(struct htg_sensor_event *ev,
+						 u64 ts)
 {
-	u64 ts;
 	s64 v, rel;
 	struct htg_p2_slot *s;
 	struct htg_p2_block *b;
 	const struct htg_p2_cont_rec *r;
-	u32 k;
+	u32 k, vc;
 
-	if (htg_sensor_p2_state != HTFG_SENSOR_P2_ST_PLAYING) {
-		*p2_on = false;
-		return false;
-	}
-	ts = ev->timestamp > 0 ? (u64)ev->timestamp : 0;
-	/*
-	 * Only DATA_ACTION events advance the virtual clock.  FLUSH/BIAS/CALI
-	 * events can carry synthetic or stale timestamps; letting them move
-	 * last_real_ts_ns would jump v and fire events early or underrun.
-	 */
-	if (ev->action == 0 && ts > htg_sensor_p2_st.last_real_ts_ns)
-		htg_sensor_p2_st.last_real_ts_ns = ts;
-
-	if (ev->action == 0 && htg_sensor_p2_is_event_type(ev->sensor_type)) {
-		if (!(htg_sensor_p2_flags & HTFG_SENSOR_P2_F_EVENTS))
-			return false;
-		if (htg_sensor_p2_inj_mark_find_locked(ev->sensor_type, ts))
-			return false;
-		ev->action = HTFG_SENSOR_P2_SUPPRESS_ACTION;
-		htg_sensor_p2_st.suppressed_events++;
-		return true;
-	}
+	if (ev->action == 0 && htg_sensor_p2_is_event_type(ev->sensor_type))
+		return htg_sensor_p2_suppress_event_locked(ev, ts);
 
 	if (ev->action != 0 || !htg_sensor_p2_is_cont_type(ev->sensor_type))
 		return false;
@@ -1056,7 +1204,23 @@ static bool htg_sensor_p2_process_event_locked(struct htg_sensor_event *ev,
 		htg_sensor_p2_fire_events_locked(vmax, ktime_get_boottime_ns());
 	}
 	if (htg_sensor_p2_select_slot_locked(v, &s) < 0) {
-		*p2_on = false;
+		u64 t_end = htg_sensor_p2_anchor_ns +
+			(u64)(htg_sensor_p2_next_vns -
+			      htg_sensor_p2_base_vns);
+
+		htg_sensor_p2_begin_bridge_locked(
+			HTFG_SENSOR_P2_ST_FALLBACK, t_end);
+		if (htg_sensor_p2_state == HTFG_SENSOR_P2_ST_BRIDGING) {
+			u64 elapsed = ts > t_end ? ts - t_end : 0;
+
+			if (elapsed >= (u64)HTG_P2_BRIDGE_NS) {
+				htg_sensor_p2_finish_bridge_locked();
+				return htg_sensor_p2_filter_event_locked(
+					ev, ts);
+			}
+			return htg_sensor_p2_bridge_cont_locked(
+				ev, elapsed);
+		}
 		return false;
 	}
 	htg_sensor_p2_st.virtual_now_ns = (u64)(v - htg_sensor_p2_base_vns);
@@ -1088,8 +1252,53 @@ static bool htg_sensor_p2_process_event_locked(struct htg_sensor_event *ev,
 					     (size_t)b->cur * b->rec_size);
 	for (k = 0; k < (u32)r->value_count && k < 6; k++)
 		ev->word[k] = r->word[k];
+	vc = (u32)r->value_count;
+	if (vc > 6)
+		vc = 6;
+	for (k = 0; k < vc; k++)
+		htg_sensor_p2_last_out[ev->sensor_type][k] = r->word[k];
+	htg_sensor_p2_last_out_vc[ev->sensor_type] = (u8)vc;
+	htg_sensor_p2_last_out_valid[ev->sensor_type] = 1;
 	htg_sensor_p2_st.rewritten_events++;
 	return true;
+}
+
+static bool htg_sensor_p2_process_bridging_locked(struct htg_sensor_event *ev,
+						  u64 ts)
+{
+	u64 elapsed = ts > htg_sensor_p2_bridge_start_ns
+			? ts - htg_sensor_p2_bridge_start_ns : 0;
+
+	if (elapsed >= (u64)HTG_P2_BRIDGE_NS) {
+		htg_sensor_p2_finish_bridge_locked();
+		return htg_sensor_p2_filter_event_locked(ev, ts);
+	}
+	if (ev->action == 0 && htg_sensor_p2_is_event_type(ev->sensor_type))
+		return htg_sensor_p2_suppress_event_locked(ev, ts);
+	if (ev->action != 0 || !htg_sensor_p2_is_cont_type(ev->sensor_type))
+		return false;
+	return htg_sensor_p2_bridge_cont_locked(ev, elapsed);
+}
+
+static bool htg_sensor_p2_process_event_locked(struct htg_sensor_event *ev)
+{
+	u64 ts = ev->timestamp > 0 ? (u64)ev->timestamp : 0;
+	u32 state = htg_sensor_p2_state;
+
+	/*
+	 * Only DATA_ACTION events advance the virtual clock.  FLUSH/BIAS/CALI
+	 * events can carry synthetic or stale timestamps; letting them move
+	 * last_real_ts_ns would jump v and fire events early or underrun.
+	 */
+	if (ev->action == 0 && ts > htg_sensor_p2_st.last_real_ts_ns)
+		htg_sensor_p2_st.last_real_ts_ns = ts;
+	if (state == HTFG_SENSOR_P2_ST_PLAYING)
+		return htg_sensor_p2_process_playing_locked(ev, ts);
+	if (state == HTFG_SENSOR_P2_ST_BRIDGING)
+		return htg_sensor_p2_process_bridging_locked(ev, ts);
+	if (READ_ONCE(htg_sensor_p2_filter_ns))
+		return htg_sensor_p2_filter_event_locked(ev, ts);
+	return false;
 }
 
 static int htg_sensor_p2_call_inject_locked(struct htg_sensor_event *ev)
@@ -1199,22 +1408,44 @@ static void htg_sensor_p2_fire_events_locked(s64 v, u64 now)
 static void htg_sensor_p2_tick_locked(void)
 {
 	u64 now;
+	u64 last;
 	s64 v;
 	struct htg_p2_slot *s;
+	u32 state = READ_ONCE(htg_sensor_p2_state);
+	u64 f = READ_ONCE(htg_sensor_p2_filter_ns);
 
-	if (htg_sensor_p2_state != HTFG_SENSOR_P2_ST_PLAYING)
+	/* Stale-event filter expires after 2s even if no fresh event arrives. */
+	if (f && ktime_get_boottime_ns() > f + 2000000000ULL)
+		WRITE_ONCE(htg_sensor_p2_filter_ns, 0);
+	if (state == HTFG_SENSOR_P2_ST_BRIDGING) {
+		last = htg_sensor_p2_st.last_real_ts_ns;
+		if (last >= htg_sensor_p2_bridge_start_ns +
+			    (u64)HTG_P2_BRIDGE_NS)
+			htg_sensor_p2_finish_bridge_locked();
 		return;
-	if (!(htg_sensor_p2_flags & HTFG_SENSOR_P2_F_EVENTS))
+	}
+	if (state != HTFG_SENSOR_P2_ST_PLAYING)
+		return;
+	last = htg_sensor_p2_st.last_real_ts_ns;
+	if (last < htg_sensor_p2_anchor_ns)
 		return;
 	now = ktime_get_boottime_ns();
-	if (htg_sensor_p2_st.last_real_ts_ns < htg_sensor_p2_anchor_ns)
-		return;
-	v = htg_sensor_p2_base_vns +
-	    (s64)(htg_sensor_p2_st.last_real_ts_ns -
-		  htg_sensor_p2_anchor_ns);
+	v = htg_sensor_p2_base_vns + (s64)(last - htg_sensor_p2_anchor_ns);
 	htg_sensor_p2_st.virtual_now_ns = (u64)(v - htg_sensor_p2_base_vns);
-	htg_sensor_p2_fire_events_locked(v, now);
-	(void)htg_sensor_p2_select_slot_locked(v, &s);
+	if (htg_sensor_p2_flags & HTFG_SENSOR_P2_F_EVENTS)
+		htg_sensor_p2_fire_events_locked(v, now);
+	if (htg_sensor_p2_select_slot_locked(v, &s) < 0) {
+		u64 t_end = htg_sensor_p2_anchor_ns +
+			(u64)(htg_sensor_p2_next_vns -
+			      htg_sensor_p2_base_vns);
+
+		htg_sensor_p2_begin_bridge_locked(
+			HTFG_SENSOR_P2_ST_FALLBACK, t_end);
+		if (htg_sensor_p2_state == HTFG_SENSOR_P2_ST_BRIDGING &&
+		    last >= htg_sensor_p2_bridge_start_ns +
+			    (u64)HTG_P2_BRIDGE_NS)
+			htg_sensor_p2_finish_bridge_locked();
+	}
 }
 
 /*
@@ -1223,8 +1454,9 @@ static void htg_sensor_p2_tick_locked(void)
  * mode it never modifies the buffer.  In Phase 1 TEST_ON mode it rewrites
  * only the defined words of DATA_ACTION target events with copy_to_user.
  * In Phase 2C PLAYING mode it rewrites the continuous 12 types from the
- * current chunk, optionally injects/suppresses event-type events, and
- * falls back to passing real events through on underrun.
+ * current chunk, optionally injects/suppresses event-type events.  On
+ * STOP or chunk exhaustion it bridges continuous values to the live real
+ * stream (M3.3) and then passes real events through.
  */
 void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 {
@@ -1234,7 +1466,6 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 	bool test_on;
 	bool sweep_on;
 	bool evtest_on;
-	bool p2_on;
 	bool p2_buf;
 	size_t len;
 	size_t off;
@@ -1242,12 +1473,16 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 	u64 end_ns;
 	u64 dur_us;
 	u32 mode;
+	u32 p2_state;
 
+	p2_state = READ_ONCE(htg_sensor_p2_state);
 	if ((!READ_ONCE(htg_sensor_diag_on) &&
 	     !READ_ONCE(htg_sensor_test_on) &&
 	     !READ_ONCE(htg_sensor_sweep_on) &&
 	     !READ_ONCE(htg_sensor_evtest_on) &&
-	     READ_ONCE(htg_sensor_p2_state) != HTFG_SENSOR_P2_ST_PLAYING) ||
+	     p2_state != HTFG_SENSOR_P2_ST_PLAYING &&
+	     p2_state != HTFG_SENSOR_P2_ST_BRIDGING &&
+	     !READ_ONCE(htg_sensor_p2_filter_ns)) ||
 	    ret <= 0 || !buf)
 		return;
 
@@ -1261,9 +1496,11 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 	test_on = READ_ONCE(htg_sensor_test_on);
 	sweep_on = READ_ONCE(htg_sensor_sweep_on);
 	evtest_on = READ_ONCE(htg_sensor_evtest_on);
-	p2_on = htg_sensor_p2_state == HTFG_SENSOR_P2_ST_PLAYING;
-	p2_buf = p2_on;
-	if (!diag_on && !test_on && !sweep_on && !evtest_on && !p2_on) {
+	p2_state = htg_sensor_p2_state;
+	p2_buf = p2_state == HTFG_SENSOR_P2_ST_PLAYING ||
+		 p2_state == HTFG_SENSOR_P2_ST_BRIDGING ||
+		 READ_ONCE(htg_sensor_p2_filter_ns) != 0;
+	if (!diag_on && !test_on && !sweep_on && !evtest_on && !p2_buf) {
 		mutex_unlock(&htg_sensor_lock);
 		return;
 	}
@@ -1292,10 +1529,8 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 			bool rewritten = false;
 
 			if (p2_buf) {
-				if (p2_on)
-					rewritten =
-						htg_sensor_p2_process_event_locked(
-							&ev, &p2_on);
+				rewritten =
+					htg_sensor_p2_process_event_locked(&ev);
 			} else {
 				if (sweep_on)
 					rewritten =
@@ -1324,7 +1559,7 @@ void htg_sensor_on_read(struct file *file, char __user *buf, ssize_t ret)
 	}
 	if (evtest_on)
 		htg_sensor_evtest_tick_locked(ktime_get_boottime_ns());
-	if (p2_buf && p2_on)
+	if (p2_buf)
 		htg_sensor_p2_tick_locked();
 	mutex_unlock(&htg_sensor_lock);
 }
@@ -1581,6 +1816,7 @@ void htg_sensor_p2_op_ctrl(struct htfg_op *kop)
 			htg_sensor_p2_st.last_err = -EAGAIN;
 		} else {
 			htg_sensor_p2_clear_counters_locked();
+			htg_sensor_p2_clear_bridge_locked();
 			htg_sensor_p2_flags = cfg.flags &
 					      HTFG_SENSOR_P2_F_EVENTS;
 			htg_sensor_p2_anchor_ns =
@@ -1602,11 +1838,17 @@ void htg_sensor_p2_op_ctrl(struct htfg_op *kop)
 		}
 		break;
 	case HTFG_SENSOR_P2_CMD_STOP:
-		htg_sensor_p2_stop_locked();
+		if (htg_sensor_p2_state == HTFG_SENSOR_P2_ST_PLAYING)
+			htg_sensor_p2_begin_bridge_locked(
+				HTFG_SENSOR_P2_ST_IDLE,
+				ktime_get_boottime_ns());
+		else if (htg_sensor_p2_state != HTFG_SENSOR_P2_ST_BRIDGING)
+			htg_sensor_p2_stop_locked();
 		htg_sensor_p2_st.last_err = 0;
 		break;
 	case HTFG_SENSOR_P2_CMD_RESET:
 		htg_sensor_p2_stop_locked();
+		htg_sensor_p2_clear_bridge_locked();
 		memset(&htg_sensor_p2_st, 0, sizeof(htg_sensor_p2_st));
 		htg_sensor_p2_clear_counters_locked();
 		break;
