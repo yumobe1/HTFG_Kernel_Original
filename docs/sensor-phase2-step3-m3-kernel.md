@@ -238,10 +238,14 @@ M2 必须在上传前按 Phase 1.5 名义比例把 App 浮点值编码成 vendor
 - `BRIDGING`（M3.3）：不再改写为 chunk 采样、不再注入事件；连续 12 类按
   `word[k] = V[k] + (real[k] - V[k]) * elapsed / 500ms`（固定点 s64 整数、四舍五入）
   从各类型最后一帧虚拟输出 V 线性收敛到当前真实值；`elapsed` 从桥接起点
-  （STOP 时 `ktime_get_boottime_ns()`；耗尽时为虚拟终点真实时间
+  （STOP 时取 `last_real_ts_ns`——最后一条已处理 DATA 事件时间戳，与事件时间戳
+  同域，避免 HAL 时间戳与 boottime 存在偏移时起点错位；耗尽时为虚拟终点真实时间
   `anchor + (next_vns - base_vns)`）起算，`elapsed >= 500ms` 的事件原样透传并结束
   桥接。毫秒级长间隔直接跳过桥接（等于透传）。F_EVENTS 生效时事件型真实 DATA
   事件在桥接期间继续抑制（`action=0xFF`）；无任何虚拟输出的类型直接透传真实。
+  注：`htg_sensor_resolve()` 对缺失符号的 `kallsyms_lookup_name()` 重查节流为
+  最多 1 次/秒（原先每次 CTRL/FEED/STATUS 都全表扫描，单次操作约 30ms），
+  控制调用恢复亚毫秒级。
 - `FALLBACK`：同 IDLE（透传），`state` 保留给 STATUS 查询；仅 STOP/RESET 可清除。
 - 出口陈旧缓存过滤：桥接结束（`end = bridge_start + 500ms`）后若 F_EVENTS 生效，
   记 `filter_ns = end`；IDLE/FALLBACK 下 `action==0` 且 `ts < filter_ns` 的事件型
@@ -279,7 +283,14 @@ M2 必须在上传前按 Phase 1.5 名义比例把 App 浮点值编码成 vendor
   STOP/耗尽统一桥接入口 + 出口陈旧事件过滤（filter_ns，事件型事件触发清除或
   2s tick 过期）+ 桥接开始即释放槽位缓冲；`SensorKernelChannel` 增
   `ST_BRIDGING`；新增 `SensorKernelBridgeSmokeTest`（A 耗尽桥接 / B 播放中 STOP
-  出口桥接 / C 重复 START/RESET/STOP 循环）待真机验证。）
+  出口桥接 / C 重复 START/RESET/STOP 循环）待真机验证。
+  2027-01-02 真机首轮：P2 回归 PASS，Case A/C 与 Case B 状态机 PASS；Case B 数值
+  校验失败（每次 3–5 类）——根因=① `htg_sensor_resolve()` 对缺失符号
+  （find_client/find_manager）每次 op 都全表扫描导致 STOP 调用约 33ms，期间内核
+  仍按虚拟时间线播放、桥接 V 比测试按调用前墙钟取的 V 新 1–2 个采样；② STOP 桥接
+  起点用 ktime boottime 与事件时间戳混域。已修：STOP 起点改 `last_real_ts_ns`、
+  符号重查 1s 节流、测试 Case B 的 V/起点改从样本流反推（最后与虚拟时间线匹配的
+  样本）；待复测。）
 - **M3.4**：M2 侧补齐（上传 JNI + 控制器预缓冲/续喂/重试 + 正式 assets 目录切换
   `SensorLibrary.DEFAULT_ASSET_DIR = "htfg_data/sensor_data"`）+ 真机验证矩阵全跑。
 

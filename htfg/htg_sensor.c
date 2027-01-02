@@ -231,6 +231,7 @@ static unsigned long htg_sensor_hfcore;
 static unsigned long htg_sensor_hf_find_client;
 static unsigned long htg_sensor_hf_find_manager;
 static unsigned long htg_sensor_hf_io_report;
+static u64 htg_sensor_resolve_next_ns;
 
 static struct htfg_sensor_status htg_sensor_status;
 static struct htfg_sensor_evtest htg_sensor_evtest_cfg;
@@ -300,6 +301,25 @@ static void *htg_sensor_hf_first_manager(void)
 static void htg_sensor_resolve(void)
 {
 	unsigned long addr;
+	u64 now;
+
+	if (READ_ONCE(htg_sensor_hf_read) &&
+	    READ_ONCE(htg_sensor_hf_fops) &&
+	    READ_ONCE(htg_sensor_hfcore) &&
+	    READ_ONCE(htg_sensor_hf_find_client) &&
+	    READ_ONCE(htg_sensor_hf_find_manager) &&
+	    READ_ONCE(htg_sensor_hf_io_report))
+		return;
+	/*
+	 * A missing symbol makes kallsyms_lookup_name() scan the whole table
+	 * (tens of ms).  Retry missing lookups at most once per second so
+	 * CTRL/FEED/STATUS stay fast while still recovering if a vendor module
+	 * is loaded later.
+	 */
+	now = ktime_get_boottime_ns();
+	if (now < READ_ONCE(htg_sensor_resolve_next_ns))
+		return;
+	WRITE_ONCE(htg_sensor_resolve_next_ns, now + 1000000000ULL);
 
 	if (!READ_ONCE(htg_sensor_hf_read)) {
 		addr = kallsyms_lookup_name("hf_manager_read");
@@ -1839,9 +1859,16 @@ void htg_sensor_p2_op_ctrl(struct htfg_op *kop)
 		break;
 	case HTFG_SENSOR_P2_CMD_STOP:
 		if (htg_sensor_p2_state == HTFG_SENSOR_P2_ST_PLAYING)
+			/*
+			 * Anchor the exit bridge in the event-timestamp domain:
+			 * the last real DATA timestamp already processed is the
+			 * final virtual output's timestamp, so the next event
+			 * starts the 500ms ramp regardless of any offset between
+			 * HAL timestamps and ktime_get_boottime_ns().
+			 */
 			htg_sensor_p2_begin_bridge_locked(
 				HTFG_SENSOR_P2_ST_IDLE,
-				ktime_get_boottime_ns());
+				htg_sensor_p2_st.last_real_ts_ns);
 		else if (htg_sensor_p2_state != HTFG_SENSOR_P2_ST_BRIDGING)
 			htg_sensor_p2_stop_locked();
 		htg_sensor_p2_st.last_err = 0;
